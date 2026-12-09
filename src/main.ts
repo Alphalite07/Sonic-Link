@@ -28,14 +28,14 @@ const wfCanvas = $<HTMLCanvasElement>("waterfallCanvas");
 const wfCtx = wfCanvas.getContext("2d")!;
 
 const PALETTE = [
-  "#00f0a0",
-  "#00c2ff",
-  "#ff4769",
-  "#ffe600",
-  "#c77dff",
-  "#ff8800",
-  "#ffffff",
-  "#05080b",
+  "#eceff4",
+  "#3b82f6",
+  "#22c55e",
+  "#eab308",
+  "#ef4444",
+  "#a855f7",
+  "#f97316",
+  "#090a0d",
 ];
 
 let micOn = false;
@@ -70,23 +70,25 @@ clearRxRgbCanvas();
 /* ---------------- LIVE SIGINT WATERFALL + TELEMETRY ---------------- */
 const wfOff = document.createElement("canvas");
 wfOff.width = wfCanvas.width;
-wfOff.height = wfCanvas.height - 24;
+wfOff.height = wfCanvas.height - 18;
 const wfOffCtx = wfOff.getContext("2d")!;
-wfOffCtx.fillStyle = "#03060a";
+wfOffCtx.fillStyle = "#090a0d";
 wfOffCtx.fillRect(0, 0, wfOff.width, wfOff.height);
 
 function heatColor(v: number): string {
   const c = Math.max(0, Math.min(1, v));
-  if (c < 0.2) return `rgb(4, ${Math.round(12 + c * 200)}, ${Math.round(24 + c * 320)})`;
-  if (c < 0.55) return `rgb(0, ${Math.round(110 + (c - 0.2) * 350)}, 255)`;
-  if (c < 0.85)
-    return `rgb(${Math.round((c - 0.55) * 300)}, 240, ${Math.round(255 - (c - 0.55) * 400)})`;
-  return `rgb(255, ${Math.round(230 - (c - 0.85) * 300)}, 40)`;
+  if (c < 0.25) return `rgb(12, 16, ${Math.round(24 + c * 180)})`;
+  if (c < 0.65) {
+    const t = (c - 0.25) / 0.4;
+    return `rgb(${Math.round(18 + t * 40)}, ${Math.round(55 + t * 85)}, ${Math.round(120 + t * 120)})`;
+  }
+  const t = (c - 0.65) / 0.35;
+  return `rgb(${Math.round(90 + t * 150)}, ${Math.round(150 + t * 90)}, ${Math.round(240 + t * 15)})`;
 }
 
 function drawTelemetry(t: RxTelemetry) {
-  $("telState").textContent = `RX: ${t.state}`;
-  $("telSnr").textContent = t.snr_db > 0 ? `SNR: +${t.snr_db.toFixed(1)} dB` : "SNR: -- dB";
+  $("telState").textContent = t.state;
+  $("telSnr").textContent = t.snr_db > 0 ? `SNR +${t.snr_db.toFixed(1)} dB` : "SNR -- dB";
   const endHz = t.band_start_hz + (t.bins.length - 1) * t.band_step_hz;
   $("telBand").textContent = `${Math.round(t.band_start_hz)}–${Math.round(endHz)} Hz`;
 
@@ -94,24 +96,24 @@ function drawTelemetry(t: RxTelemetry) {
 
   const n = Math.max(1, t.bins.length);
   const w = wfCanvas.width;
-  const specH = 24;
+  const specH = 18;
   const barW = w / n;
 
   wfOffCtx.drawImage(wfOff, 0, 2);
   for (let i = 0; i < n; i++) {
     const val = t.bins[i] ?? 0;
     const active = t.active_slots.includes(i);
-    wfOffCtx.fillStyle = active ? "#ffe600" : heatColor(val);
+    wfOffCtx.fillStyle = active ? "#eceff4" : heatColor(val);
     wfOffCtx.fillRect(i * barW, 0, Math.ceil(barW), 2);
   }
 
-  wfCtx.fillStyle = "#03060a";
+  wfCtx.fillStyle = "#090a0d";
   wfCtx.fillRect(0, 0, w, specH);
   for (let i = 0; i < n; i++) {
     const val = t.bins[i] ?? 0;
     const active = t.active_slots.includes(i);
     const bh = Math.max(1, val * (specH - 3));
-    wfCtx.fillStyle = active ? "#ffe600" : "#00f0a0";
+    wfCtx.fillStyle = active ? "#eceff4" : "#3b82f6";
     wfCtx.fillRect(i * barW + 1, specH - bh, Math.max(2, barW - 2), bh);
   }
   wfCtx.drawImage(wfOff, 0, specH);
@@ -147,14 +149,14 @@ function appendRxCard(
 
   for (const b of badges) {
     const sp = document.createElement("span");
-    sp.className = `pill ${b.cls ?? ""}`;
+    sp.className = `tag ${b.cls ?? ""}`;
     sp.textContent = b.text;
     right.appendChild(sp);
   }
 
   if (ackSeq && ackSeq > 0) {
     const ackBtn = document.createElement("button");
-    ackBtn.className = "mini";
+    ackBtn.className = "btn-sm";
     ackBtn.textContent = "ACK";
     ackBtn.onclick = async () => {
       ackBtn.disabled = true;
@@ -166,7 +168,7 @@ function appendRxCard(
 
   if (extraBtn) {
     const eb = document.createElement("button");
-    eb.className = "mini primary";
+    eb.className = "btn-sm btn-primary";
     eb.textContent = extraBtn.label;
     eb.onclick = extraBtn.onClick;
     right.appendChild(eb);
@@ -176,8 +178,8 @@ function appendRxCard(
   let ttlBar: HTMLElement | null = null;
   if (ttlSecs > 0) {
     ttlLabel = document.createElement("span");
-    ttlLabel.className = "pill amber";
-    ttlLabel.textContent = `BURN ${ttlSecs}s`;
+    ttlLabel.className = "tag tag-warn mono";
+    ttlLabel.textContent = `${ttlSecs}s`;
     right.appendChild(ttlLabel);
   }
 
@@ -218,7 +220,7 @@ setInterval(() => {
       item.card.remove();
       burnTimers.splice(i, 1);
     } else {
-      item.label.textContent = `BURN ${Math.ceil(rem / 1000)}s`;
+      item.label.textContent = `${Math.ceil(rem / 1000)}s`;
       item.bar.style.width = `${Math.max(0, (rem / item.totalMs) * 100)}%`;
     }
   }
@@ -238,15 +240,15 @@ function handleDecodedText(ev: SonicTextEvent) {
   const isFlash = (ev.flags & FLAG_FLASH) !== 0;
 
   const badges: { text: string; cls?: string }[] = [];
-  if (isDuress) badges.push({ text: "⚠ SILENT DURESS", cls: "red" });
-  if (isFlash) badges.push({ text: "FLASH", cls: "amber" });
-  if (ev.is_cover_layer) badges.push({ text: "CHAMELEON COVER", cls: "cyan" });
-  if (ev.forward_secret) badges.push({ text: `RATCHET #${ev.seq}`, cls: "green" });
-  if (ev.fec_repaired > 0) badges.push({ text: `RS REPAIRED ${ev.fec_repaired}B`, cls: "amber" });
-  if (ev.snr_db > 0) badges.push({ text: `+${ev.snr_db.toFixed(1)}dB`, cls: "" });
+  if (isDuress) badges.push({ text: "Duress", cls: "tag-danger" });
+  if (isFlash) badges.push({ text: "Priority", cls: "tag-warn" });
+  if (ev.is_cover_layer) badges.push({ text: "Cover", cls: "tag-info" });
+  if (ev.forward_secret) badges.push({ text: `#${ev.seq}`, cls: "tag-ok mono" });
+  if (ev.fec_repaired > 0) badges.push({ text: `FEC ${ev.fec_repaired}B`, cls: "tag-warn" });
+  if (ev.snr_db > 0) badges.push({ text: `+${ev.snr_db.toFixed(1)} dB`, cls: "mono" });
 
   const cls = isDuress ? "duress" : ev.is_cover_layer ? "cover" : isFlash ? "flash" : "";
-  appendRxCard(`[${ts}] FROM ${ev.callsign || "UNIT"}`, badges, ev.text, cls, ev.ttl_secs, ev.seq);
+  appendRxCard(`${ev.callsign || "Unit"} · ${ts}`, badges, ev.text, cls, ev.ttl_secs, ev.seq);
   missionLogEntries.push({ ts, kind: "TEXT", meta: ev.callsign, body: ev.text });
   resetDeadMan();
   maybeAutoAck(ev.seq);
@@ -276,14 +278,14 @@ function handleDecodedBeacon(ev: SonicBeaconEvent) {
   const ts = new Date().toLocaleTimeString();
   const isDuress = (ev.flags & FLAG_DURESS) !== 0;
   const badges: { text: string; cls?: string }[] = [
-    { text: "BREVITY BEACON", cls: "amber" },
-    { text: `SEQ #${ev.seq}`, cls: "green" },
+    { text: "Preset", cls: "tag-warn" },
+    { text: `#${ev.seq}`, cls: "tag-ok mono" },
   ];
-  if (isDuress) badges.push({ text: "⚠ DURESS", cls: "red" });
+  if (isDuress) badges.push({ text: "Duress", cls: "tag-danger" });
   appendRxCard(
-    `[${ts}] FLASH FROM ${ev.callsign || "UNIT"}`,
+    `${ev.callsign || "Unit"} · ${ts}`,
     badges,
-    `>> ${ev.code} <<`,
+    ev.code,
     isDuress ? "duress" : "flash",
     ev.ttl_secs,
     ev.seq
@@ -295,21 +297,21 @@ function handleDecodedBeacon(ev: SonicBeaconEvent) {
 function handleDecodedFile(ev: SonicFileEvent) {
   const ts = new Date().toLocaleTimeString();
   const badges: { text: string; cls?: string }[] = [
-    { text: "FILE DROP", cls: "cyan" },
-    { text: `${ev.bytes.length} B`, cls: "" },
-    { text: `SHA256:${ev.sha256_short}`, cls: "green" },
+    { text: "File", cls: "tag-info" },
+    { text: `${ev.bytes.length} B`, cls: "mono" },
+    { text: ev.sha256_short, cls: "tag-ok mono" },
   ];
-  if (ev.fec_repaired > 0) badges.push({ text: `RS ${ev.fec_repaired}B`, cls: "amber" });
+  if (ev.fec_repaired > 0) badges.push({ text: `FEC ${ev.fec_repaired}B`, cls: "tag-warn" });
 
   appendRxCard(
-    `[${ts}] FILE FROM ${ev.callsign || "UNIT"}`,
+    `${ev.callsign || "Unit"} · ${ts}`,
     badges,
-    `File: ${ev.filename} (${ev.bytes.length} bytes)`,
+    `${ev.filename} (${ev.bytes.length} bytes)`,
     "cover",
     ev.ttl_secs,
     ev.seq,
     {
-      label: "Download File",
+      label: "Download",
       onClick: () => {
         const blob = new Blob([new Uint8Array(ev.bytes)], { type: "application/octet-stream" });
         const url = URL.createObjectURL(blob);
@@ -330,20 +332,20 @@ function handleDecodedGrid(ev: SonicGridEvent) {
   const isDuress = (ev.flags & FLAG_DURESS) !== 0;
   const coords = `${ev.lat.toFixed(6)}, ${ev.lon.toFixed(6)}`;
   const badges: { text: string; cls?: string }[] = [
-    { text: "GRID PIN", cls: "amber" },
-    { text: `SEQ #${ev.seq}`, cls: "green" },
+    { text: "Location", cls: "tag-warn" },
+    { text: `#${ev.seq}`, cls: "tag-ok mono" },
   ];
-  if (isDuress) badges.push({ text: "⚠ DURESS", cls: "red" });
+  if (isDuress) badges.push({ text: "Duress", cls: "tag-danger" });
 
   appendRxCard(
-    `[${ts}] GRID FROM ${ev.callsign || "UNIT"}`,
+    `${ev.callsign || "Unit"} · ${ts}`,
     badges,
-    `LABEL: ${ev.label || "WAYPOINT"}\nCOORDS: ${coords}\nALT: ${ev.alt_m.toFixed(1)} m`,
+    `${ev.label || "Waypoint"}: ${coords}`,
     isDuress ? "duress" : "flash",
     ev.ttl_secs,
     ev.seq,
     {
-      label: "Copy Coords",
+      label: "Copy",
       onClick: () => navigator.clipboard.writeText(coords),
     }
   );
@@ -354,9 +356,9 @@ function handleDecodedGrid(ev: SonicGridEvent) {
 function handleDeliveryAck(ev: SonicAckEvent) {
   const ts = new Date().toLocaleTimeString();
   appendRxCard(
-    `[${ts}] RECEIPT FROM ${ev.from_callsign}`,
-    [{ text: `✓ CONFIRMED #${ev.acked_seq}`, cls: "green" }],
-    `Delivery verified by ${ev.from_callsign} for packet SEQ #${ev.acked_seq}.`,
+    `${ev.from_callsign} · ${ts}`,
+    [{ text: `Confirmed #${ev.acked_seq}`, cls: "tag-ok" }],
+    `Delivery confirmed for packet #${ev.acked_seq}.`,
     "",
     0
   );
@@ -432,8 +434,8 @@ const backend = new SonicBackend({
 async function refreshAudit() {
   try {
     const audit = await backend.getSecurityAudit();
-    $("telRatchet").textContent = `RATCHET: ${audit.ratchet_enabled ? "ON" : "OFF"} • TX #${audit.tx_seq}`;
-    $("telSyncHz").textContent = `KEYED SYNC: ${audit.keyed_sync_hz.map((f) => `${Math.round(f)}Hz`).join(" / ")}`;
+    $("telRatchet").textContent = `Ratchet ${audit.ratchet_enabled ? "On" : "Off"} · TX #${audit.tx_seq}`;
+    $("telSyncHz").textContent = `Sync ${audit.keyed_sync_hz.map((f) => `${Math.round(f)}Hz`).join(" / ")}`;
     $("auditDump").textContent = JSON.stringify(audit, null, 2);
   } catch {
     // ignore before init
@@ -442,10 +444,14 @@ async function refreshAudit() {
 
 backend.init().then(() => {
   $("runtimeSub").textContent =
-    (isTauri() ? "[NATIVE CPAL] " : "[OFFLINE WASM PWA] ") +
-    "XChaCha20-Poly1305 • Dynamic Per-Symbol FHSS • Forward-Secret Ratchet • RS(255,223)";
+    (isTauri() ? "Native Audio · " : "WebAssembly · ") +
+    "XChaCha20-Poly1305 · Dynamic FHSS";
   refreshAudit();
 });
+
+$("btnToggleChannel").onclick = () => {
+  $("channelDrawer").classList.toggle("hidden");
+};
 
 /* ---------------- TABS, MIC, STOP, PANIC ZEROIZE ---------------- */
 document.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
@@ -467,11 +473,11 @@ $("btnMic").onclick = async () => {
     micOn = nextState;
     await backend.toggleMic(nextState);
     $("btnMic").textContent = micOn ? "Stop Receiver" : "Start Receiver";
-    $("btnMic").className = micOn ? "danger" : "primary";
+    $("btnMic").className = micOn ? "btn-danger" : "btn-primary";
   } catch (err) {
     micOn = false;
     $("btnMic").textContent = "Start Receiver";
-    $("btnMic").className = "primary";
+    $("btnMic").className = "btn-primary";
     $("micBadge").textContent = "Mic Error";
     alert(`Mic error: ${err}`);
   }
@@ -486,7 +492,7 @@ $("btnStopAll").onclick = async () => {
     micOn = false;
     await backend.toggleMic(false);
     $("btnMic").textContent = "Start Receiver";
-    $("btnMic").className = "primary";
+    $("btnMic").className = "btn-primary";
   }
   $("txTextStatus").textContent = "Stopped";
   $("txRgbStatus").textContent = "Stopped";
@@ -505,12 +511,13 @@ async function executePanicZeroize() {
   $<HTMLInputElement>("txCoverText").value = "";
   $("pskDisplay").classList.add("hidden");
   $("pskDisplay").textContent = "";
-  $("coverBadge").textContent = "COVER: OFF";
+  $("coverBadge").textContent = "OFF";
+  $("coverBadge").className = "tag mono";
   $("coverInputWrap").classList.add("hidden");
   $("acousticPeerBanner").classList.add("hidden");
-  $("keyFp").textContent = `WIPED (${fp})`;
-  $("keyFp").className = "badge red";
-  $("rxFeed").innerHTML = `<div class="empty-feed">[PANIC ZEROIZE EXECUTED] All keys, ratchets, and logs wiped from RAM.</div>`;
+  $("keyFp").textContent = `WIPED ${fp}`;
+  $("keyFp").className = "tag tag-danger mono";
+  $("rxFeed").innerHTML = `<div class="empty-feed">Session wiped from memory.</div>`;
   burnTimers.length = 0;
   missionLogEntries.length = 0;
   clearRxRgbCanvas();
@@ -567,16 +574,16 @@ $("btnDerive").onclick = async () => {
   const passphrase = $<HTMLInputElement>("inpPass").value;
   if (!passphrase) return;
   const fp = await backend.setPassphrase(passphrase, "SONICLINK-VAULT-V2");
-  $("keyFp").textContent = `KEY: ${fp}`;
-  $("keyFp").className = "badge green";
+  $("keyFp").textContent = fp;
+  $("keyFp").className = "tag tag-ok mono";
   $("pskDisplay").classList.add("hidden");
   refreshAudit();
 };
 
 $("btnGenPsk").onclick = async () => {
   const hexKey = await backend.generatePsk();
-  $("keyFp").textContent = "KEY: PSK-256";
-  $("keyFp").className = "badge green";
+  $("keyFp").textContent = "PSK-256";
+  $("keyFp").className = "tag tag-ok mono";
   $("pskDisplay").textContent = `256-bit PSK: ${hexKey}`;
   $("pskDisplay").classList.remove("hidden");
   refreshAudit();
@@ -585,8 +592,8 @@ $("btnGenPsk").onclick = async () => {
 $("btnImportPsk").onclick = async () => {
   try {
     const fp = await backend.importPsk($<HTMLInputElement>("inpPass").value);
-    $("keyFp").textContent = `KEY: ${fp}`;
-    $("keyFp").className = "badge green";
+    $("keyFp").textContent = fp;
+    $("keyFp").className = "tag tag-ok mono";
     refreshAudit();
   } catch (err) {
     alert(String(err));
@@ -601,8 +608,8 @@ $("btnSetCover").onclick = async () => {
   const coverPass = $<HTMLInputElement>("inpCoverPass").value;
   const res = await backend.setCoverPassphrase(coverPass, "SONICLINK-VAULT-V2");
   const armed = res !== "CLEARED";
-  $("coverBadge").textContent = armed ? `COVER: ${res}` : "COVER: OFF";
-  $("coverBadge").className = armed ? "badge cyan" : "badge";
+  $("coverBadge").textContent = armed ? res : "OFF";
+  $("coverBadge").className = armed ? "tag tag-info mono" : "tag mono";
   $("coverInputWrap").classList.toggle("hidden", !armed);
   refreshAudit();
 };
@@ -655,9 +662,9 @@ async function finalizePairing(peerPayload: string) {
   try {
     const fp = await backend.completeX25519(peerPayload);
     stopQrCamera();
-    $("keyFp").textContent = `ECDH: ${fp}`;
-    $("keyFp").className = "badge green";
-    $("qrStatus").textContent = `PAIRED! Verify both devices show SAS: ${fp}`;
+    $("keyFp").textContent = fp;
+    $("keyFp").className = "tag tag-ok mono";
+    $("qrStatus").textContent = `Paired. Verify SAS: ${fp}`;
     $("acousticPeerBanner").classList.add("hidden");
     pendingAcousticPeerQr = "";
     myQrPayload = "";
@@ -863,8 +870,8 @@ setInterval(() => {
   deadManRemaining = Math.max(0, deadManRemaining - 1);
   const mm = String(Math.floor(deadManRemaining / 60)).padStart(2, "0");
   const ss = String(deadManRemaining % 60).padStart(2, "0");
-  $("deadManBadge").textContent = `IDLE WIPE: ${mm}:${ss}`;
-  $("deadManBadge").className = deadManRemaining <= 15 ? "badge red" : "badge warn";
+  $("deadManBadge").textContent = `Idle ${mm}:${ss}`;
+  $("deadManBadge").className = deadManRemaining <= 15 ? "tag tag-danger mono" : "tag tag-warn mono";
   if (deadManRemaining === 0) {
     deadManSecs = 0;
     $<HTMLSelectElement>("selDeadMan").value = "0";
@@ -895,8 +902,8 @@ $("fileOpenLog").onchange = async (e) => {
     };
     for (const entry of parsed.entries) {
       appendRxCard(
-        `[ARCHIVED ${entry.ts}] ${entry.meta}`,
-        [{ text: "SEALED LOG", cls: "cyan" }],
+        `Archived ${entry.ts} · ${entry.meta}`,
+        [{ text: "Sealed Log", cls: "tag-info" }],
         entry.body,
         "cover",
         0
@@ -913,7 +920,7 @@ $("fileOpenLog").onchange = async (e) => {
 $("btnClearTerm").onclick = () => {
   burnTimers.length = 0;
   missionLogEntries.length = 0;
-  $("rxFeed").innerHTML = `<div class="empty-feed">Terminal scrubbed. Listening...</div>`;
+  $("rxFeed").innerHTML = `<div class="empty-feed">No transmissions received yet.</div>`;
 };
 
 $("fileAscii").onchange = (e) => {
@@ -1013,8 +1020,8 @@ const drawHistory: ImageData[] = [];
 function renderTacticalGrid(canvas: HTMLCanvasElement) {
   const ctx = canvas.getContext("2d")!;
   ctx.clearRect(0, 0, 256, 256);
-  ctx.strokeStyle = "rgba(0, 194, 255, 0.24)";
-  ctx.fillStyle = "rgba(0, 240, 160, 0.55)";
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.10)";
+  ctx.fillStyle = "rgba(255, 255, 255, 0.35)";
   ctx.font = "9px monospace";
   ctx.lineWidth = 1;
   const step = 32;
@@ -1134,22 +1141,22 @@ $("btnRefreshAudit").onclick = refreshAudit;
 $("btnRunSelfTest").onclick = async () => {
   const box = $("selfTestResults");
   box.classList.remove("hidden");
-  box.innerHTML = `<div class="empty-feed">Running AEGIS Crypto + DSP + Stego-WAV diagnostics...</div>`;
+  box.innerHTML = `<div class="empty-feed">Running diagnostics...</div>`;
   const report = await backend.runSelfDiagnostics();
   box.innerHTML = "";
   const hdr = document.createElement("div");
   hdr.className = `msg-card ${report.all_passed ? "" : "err"}`;
-  hdr.innerHTML = `<div class="msg-head"><b>${
-    report.all_passed ? "ALL AEGIS SUBSYSTEMS VERIFIED" : "DIAGNOSTIC FAILURE"
-  }</b><span class="pill green">TURBO: ${Math.round(report.turbo_bps)} bps</span></div>`;
+  hdr.innerHTML = `<div class="msg-head"><strong>${
+    report.all_passed ? "All Checks Passed" : "Diagnostic Failure"
+  }</strong><span class="tag tag-ok mono">${Math.round(report.turbo_bps)} bps</span></div>`;
   box.appendChild(hdr);
 
   for (const item of report.items) {
     const row = document.createElement("div");
     row.className = `msg-card ${item.passed ? "" : "err"}`;
-    row.innerHTML = `<div class="msg-head"><span>${item.name}</span><span class="pill ${
-      item.passed ? "green" : "red"
-    }">${item.passed ? "PASS" : "FAIL"}</span></div><pre class="msg-body">${item.detail}</pre>`;
+    row.innerHTML = `<div class="msg-head"><span>${item.name}</span><span class="tag ${
+      item.passed ? "tag-ok" : "tag-danger"
+    }">${item.passed ? "PASS" : "FAIL"}</span></div><pre class="msg-body muted-sm">${item.detail}</pre>`;
     box.appendChild(row);
   }
 };
