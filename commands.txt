@@ -1,5 +1,5 @@
 ================================================================================
-SONICLINK MK-II // AEGIS — COMPLETE COMMAND REFERENCE
+SONICLINK — COMPLETE COMMAND REFERENCE
 ================================================================================
 
 1. BUILD WASM ENGINE (Run after editing crates/soniclink-core or soniclink-wasm)
@@ -11,16 +11,26 @@ wasm-pack build crates/soniclink-wasm --target web --out-dir ../../src/wasm-pkg
 cargo test -p soniclink-core
 cargo check -p soniclink
 
-3. BUILD & PREVIEW OFFLINE PWA
+3. RUN LOCAL SERVERS (Browser / Offline PWA)
 --------------------------------------------------------------------------------
-npm run build
-npm run preview
+npm run dev       # Vite dev server at http://localhost:1420
+npm run build     # Compile TypeScript + Vite PWA bundle into dist/
+npm run preview   # Serve production PWA at http://localhost:4173
 
 4. RUN / BUILD NATIVE DESKTOP APP (Tauri v2 + cpal)
 --------------------------------------------------------------------------------
 npm run tauri dev
-npm run tauri build
+npm run tauri build   # Outputs target/release/soniclink.exe + .msi + setup.exe
 
-5. HTTPS TUNNEL FOR MOBILE PWA (Camera + Mic Permissions)
+5. ANDROID APK & CROSS-PLATFORM RELEASE BUILDS
+--------------------------------------------------------------------------------
+# Local Android build (requires JDK 17 + Android SDK/NDK):
+npx tauri android init
+npx tauri android build --apk
+
+# Or run the "Build SonicLink Cross-Platform" workflow in GitHub Actions
+# (.github/workflows/build-release.yml) for Windows .exe, Android .apk, & Linux.
+
+6. HTTPS TUNNEL FOR MOBILE PWA (Camera + Mic Permissions)
 --------------------------------------------------------------------------------
 cloudflared tunnel --url http://localhost:4173
