@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SonicLink AEGIS",
   "version": "0.2.0",
-  "identifier": "io.soniclink.app",
+  "identifier": "io.soniclink.aegis",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
