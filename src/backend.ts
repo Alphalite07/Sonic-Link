@@ -5,14 +5,129 @@ export type StrokePoint = {
   pen_down: boolean;
 };
 
+export type RxTelemetry = {
+  bins: number[];
+  snr_db: number;
+  state: string;
+  receiving_bytes: number;
+  active_slots: number[];
+  band_start_hz: number;
+  band_step_hz: number;
+};
+
+export type SecurityAudit = {
+  fingerprint: string;
+  callsign: string;
+  ratchet_enabled: boolean;
+  tx_seq: number;
+  has_cover_key: boolean;
+  const_padding: boolean;
+  stealth_cloak: boolean;
+  band: "Audible" | "Ultrasonic";
+  profile: "TurboDualBand" | "RobustSingleBand";
+  keyed_sync_hz: [number, number, number, number];
+};
+
+export type DiagnosticItem = {
+  name: string;
+  passed: boolean;
+  detail: string;
+};
+
+export type SelfTestReport = {
+  all_passed: boolean;
+  turbo_bps: number;
+  items: DiagnosticItem[];
+};
+
+export type CalibrationReport = {
+  audible_snr_db: number;
+  ultrasonic_snr_db: number;
+  ultrasonic_supported: boolean;
+  recommended_band: string;
+};
+
+export type SonicTextEvent = {
+  text: string;
+  callsign: string;
+  seq: number;
+  ttl_secs: number;
+  flags: number;
+  is_cover_layer: boolean;
+  forward_secret: boolean;
+  fec_repaired: number;
+  snr_db: number;
+};
+
+export type SonicBeaconEvent = {
+  code: string;
+  callsign: string;
+  seq: number;
+  flags: number;
+  ttl_secs: number;
+};
+
+export type SonicFileEvent = {
+  filename: string;
+  bytes: number[];
+  sha256_short: string;
+  callsign: string;
+  seq: number;
+  ttl_secs: number;
+  fec_repaired: number;
+};
+
+export type SonicGridEvent = {
+  lat: number;
+  lon: number;
+  alt_m: number;
+  label: string;
+  callsign: string;
+  seq: number;
+  ttl_secs: number;
+  flags: number;
+};
+
+export type SonicAckEvent = {
+  acked_seq: number;
+  from_callsign: string;
+  seq: number;
+};
+
+export type SonicPeerPubKeyEvent = {
+  qr_payload: string;
+  callsign: string;
+};
+
+export type SonicEvent =
+  | { kind: "Text"; data: SonicTextEvent }
+  | { kind: "Drawing"; data: { strokes: StrokePoint[]; callsign: string; seq: number } }
+  | { kind: "Beacon"; data: SonicBeaconEvent }
+  | { kind: "FileDrop"; data: SonicFileEvent }
+  | { kind: "GridPin"; data: SonicGridEvent }
+  | { kind: "DeliveryAck"; data: SonicAckEvent }
+  | { kind: "PeerPubKey"; data: SonicPeerPubKeyEvent }
+  | { kind: "Status"; data: string }
+  | { kind: "Error"; data: string };
+
+export const FLAG_DURESS = 0x01;
+export const FLAG_FLASH = 0x02;
+
 export interface SonicCallbacks {
   onMicStatus: (s: string) => void;
   onMuteState: (muted: boolean) => void;
   onStatus: (s: string) => void;
   onError: (s: string) => void;
-  onText: (t: string) => void;
-  onDrawing: (pts: StrokePoint[]) => void;
-  onRgbFrame: (rgb: Uint8Array | number[]) => void;
+  onText: (ev: SonicTextEvent) => void;
+  onBeacon: (ev: SonicBeaconEvent) => void;
+  onFileDrop: (ev: SonicFileEvent) => void;
+  onGridPin: (ev: SonicGridEvent) => void;
+  onDeliveryAck: (ev: SonicAckEvent) => void;
+  onPeerPubKey: (ev: SonicPeerPubKeyEvent) => void;
+  onDrawing: (pts: StrokePoint[], callsign: string, seq: number) => void;
+  onRgbFrame: (rgb: Uint8Array | number[], row?: number) => void;
+  onTelemetry: (t: RxTelemetry) => void;
+  onCalibration?: (c: CalibrationReport) => void;
 }
 
 export const isTauri = () =>
@@ -21,7 +136,6 @@ export const isTauri = () =>
 export class SonicBackend {
   private cb: SonicCallbacks;
 
-  // Browser / Offline WASM PWA runtime fields
   private audioCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
   private micSource: MediaStreamAudioSourceNode | null = null;
@@ -35,9 +149,26 @@ export class SonicBackend {
   private wasMuted = false;
   private rgbTimer: number | null = null;
   private analogMode = false;
+  private lastTelMs = 0;
+  private probeChunks: Float32Array[] | null = null;
 
   constructor(cb: SonicCallbacks) {
     this.cb = cb;
+  }
+
+  private dispatchEvents(events: SonicEvent[]) {
+    for (const ev of events) {
+      if (ev.kind === "Text") this.cb.onText(ev.data);
+      else if (ev.kind === "Beacon") this.cb.onBeacon(ev.data);
+      else if (ev.kind === "FileDrop") this.cb.onFileDrop(ev.data);
+      else if (ev.kind === "GridPin") this.cb.onGridPin(ev.data);
+      else if (ev.kind === "DeliveryAck") this.cb.onDeliveryAck(ev.data);
+      else if (ev.kind === "PeerPubKey") this.cb.onPeerPubKey(ev.data);
+      else if (ev.kind === "Drawing")
+        this.cb.onDrawing(ev.data.strokes, ev.data.callsign, ev.data.seq);
+      else if (ev.kind === "Status") this.cb.onStatus(ev.data);
+      else if (ev.kind === "Error") this.cb.onError(ev.data);
+    }
   }
 
   async init() {
@@ -45,11 +176,15 @@ export class SonicBackend {
       const { listen } = await import("@tauri-apps/api/event");
       listen<string>("mic-status", (e) => this.cb.onMicStatus(e.payload));
       listen<boolean>("tx-mute-state", (e) => this.cb.onMuteState(e.payload));
-      listen<string>("rx-status", (e) => this.cb.onStatus(e.payload));
-      listen<string>("rx-error", (e) => this.cb.onError(e.payload));
-      listen<string>("rx-text", (e) => this.cb.onText(e.payload));
-      listen<StrokePoint[]>("rx-drawing", (e) => this.cb.onDrawing(e.payload));
-      listen<number[]>("rx-rgb-frame", (e) => this.cb.onRgbFrame(e.payload));
+      listen<SonicEvent[]>("rx-events", (e) => this.dispatchEvents(e.payload));
+      listen<RxTelemetry>("rx-telemetry", (e) => this.cb.onTelemetry(e.payload));
+      listen<CalibrationReport>("calibration-result", (e) =>
+        this.cb.onCalibration?.(e.payload)
+      );
+      listen<number[]>("rx-rgb-frame", async (e) => {
+        const row = await this.tauriInvoke<number>("rgb_row_progress").catch(() => undefined);
+        this.cb.onRgbFrame(e.payload, row);
+      });
     } else {
       const mod = await import("./wasm-pkg/soniclink_wasm.js");
       await mod.default();
@@ -85,7 +220,6 @@ export class SonicBackend {
       this.activeSources = this.activeSources.filter((s) => s !== src);
     };
 
-    // Acoustic Echo Self-Mute window: playback duration + 320ms room reverb tail
     const durMs = (pcm.length / this.audioCtx.sampleRate) * 1000;
     this.muteUntil = Math.max(this.muteUntil, performance.now() + durMs + 320);
     if (!this.loopback) {
@@ -114,9 +248,19 @@ export class SonicBackend {
     this.cb.onMuteState(false);
   }
 
+  async setCallsign(callsign: string) {
+    if (isTauri()) return this.tauriInvoke<void>("set_callsign", { callsign });
+    this.wasm.set_callsign(callsign);
+  }
+
   async setPassphrase(passphrase: string, salt: string): Promise<string> {
     if (isTauri()) return this.tauriInvoke("set_passphrase", { passphrase, salt });
     return this.wasm.set_passphrase(passphrase, salt);
+  }
+
+  async setCoverPassphrase(passphrase: string, salt: string): Promise<string> {
+    if (isTauri()) return this.tauriInvoke("set_cover_passphrase", { passphrase, salt });
+    return this.wasm.set_cover_passphrase(passphrase, salt);
   }
 
   async generatePsk(): Promise<string> {
@@ -134,6 +278,15 @@ export class SonicBackend {
     return this.wasm.init_x25519();
   }
 
+  async sendX25519Audio(): Promise<void> {
+    if (isTauri()) {
+      await this.tauriInvoke("send_x25519_audio");
+      return;
+    }
+    const pcm: Float32Array = this.wasm.encode_x25519_audio(this.audioCtx!.sampleRate);
+    this.playWebPcm(pcm);
+  }
+
   async completeX25519(peerQr: string): Promise<string> {
     if (isTauri()) return this.tauriInvoke("complete_x25519", { peerQr });
     return this.wasm.complete_x25519(peerQr);
@@ -144,10 +297,46 @@ export class SonicBackend {
     this.wasm.set_band(ultrasonic);
   }
 
+  async setProfile(turbo: boolean) {
+    if (isTauri()) return this.tauriInvoke<void>("set_profile", { turbo });
+    this.wasm.set_profile(turbo);
+  }
+
+  async setStealthCloak(enabled: boolean) {
+    if (isTauri()) return this.tauriInvoke<void>("set_stealth_cloak", { enabled });
+    this.wasm.set_stealth_cloak(enabled);
+  }
+
+  async setRatchetEnabled(enabled: boolean) {
+    if (isTauri()) return this.tauriInvoke<void>("set_ratchet_enabled", { enabled });
+    this.wasm.set_ratchet_enabled(enabled);
+  }
+
+  async setConstPadding(enabled: boolean) {
+    if (isTauri()) return this.tauriInvoke<void>("set_const_padding", { enabled });
+    this.wasm.set_const_padding(enabled);
+  }
+
+  async resyncRatchet() {
+    if (isTauri()) return this.tauriInvoke<void>("resync_ratchet");
+    this.wasm.resync_ratchet();
+  }
+
+  async panicZeroize(): Promise<string> {
+    await this.stopTx();
+    if (isTauri()) return this.tauriInvoke("panic_zeroize");
+    return this.wasm.panic_zeroize();
+  }
+
   async setRxMode(mode: "digital" | "analog") {
     this.analogMode = mode === "analog";
     if (isTauri()) return this.tauriInvoke<void>("set_rx_mode", { mode });
     this.wasm.set_analog_mode(this.analogMode);
+  }
+
+  async clearRgbCanvas() {
+    if (isTauri()) return this.tauriInvoke<void>("clear_rgb_canvas");
+    this.wasm.clear_rgb_canvas();
   }
 
   async setLoopback(enabled: boolean) {
@@ -159,10 +348,67 @@ export class SonicBackend {
     }
   }
 
+  async getSecurityAudit(): Promise<SecurityAudit> {
+    if (isTauri()) return this.tauriInvoke("get_security_audit");
+    return JSON.parse(this.wasm.get_security_audit()) as SecurityAudit;
+  }
+
+  async runSelfDiagnostics(): Promise<SelfTestReport> {
+    if (isTauri()) return this.tauriInvoke("run_self_diagnostics");
+    return JSON.parse(this.wasm.run_self_diagnostics()) as SelfTestReport;
+  }
+
+  async sealMissionLog(logJson: string): Promise<Uint8Array> {
+    if (isTauri()) {
+      const arr = await this.tauriInvoke<number[]>("seal_mission_log", { logJson });
+      return new Uint8Array(arr);
+    }
+    return this.wasm.seal_mission_log(logJson);
+  }
+
+  async openMissionLog(sealed: Uint8Array): Promise<string> {
+    if (isTauri()) {
+      return this.tauriInvoke("open_mission_log", { sealed: Array.from(sealed) });
+    }
+    return this.wasm.open_mission_log(sealed);
+  }
+
+  async runCalibrationProbe(): Promise<void> {
+    if (isTauri()) {
+      await this.tauriInvoke("run_calibration_probe");
+      return;
+    }
+    const wasListening = Boolean(this.micStream);
+    if (!wasListening) {
+      await this.toggleMic(true);
+    }
+    const sr = this.audioCtx!.sampleRate;
+    const chirp: Float32Array = this.wasm.generate_calibration_chirp(sr);
+    this.probeChunks = [];
+    this.playWebPcm(chirp);
+    await new Promise((r) => setTimeout(r, 600));
+    const chunks = this.probeChunks ?? [];
+    this.probeChunks = null;
+    const total = chunks.reduce((acc, c) => acc + c.length, 0);
+    const merged = new Float32Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const report = JSON.parse(
+      this.wasm.analyze_calibration_samples(merged, sr)
+    ) as CalibrationReport;
+    this.cb.onCalibration?.(report);
+    if (!wasListening) {
+      await this.toggleMic(false);
+    }
+  }
+
   private cleanupWebMic() {
     if (this.silentGain) {
-    this.silentGain.disconnect();
-    this.silentGain = null;
+      this.silentGain.disconnect();
+      this.silentGain = null;
     }
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
@@ -192,7 +438,6 @@ export class SonicBackend {
       return;
     }
 
-    // Ensure no leftover nodes/timers exist before starting
     this.cleanupWebMic();
 
     const ctx = this.audioCtx!;
@@ -228,6 +473,11 @@ export class SonicBackend {
     this.micSource = ctx.createMediaStreamSource(this.micStream);
     this.workletNode = new AudioWorkletNode(ctx, "mic-tap");
     this.workletNode.port.onmessage = (e) => {
+      const chunk = e.data as Float32Array;
+      if (this.probeChunks) {
+        this.probeChunks.push(new Float32Array(chunk));
+        return;
+      }
       const muted = !this.loopback && performance.now() < this.muteUntil;
       if (muted !== this.wasMuted) {
         this.wasMuted = muted;
@@ -235,13 +485,14 @@ export class SonicBackend {
       }
       if (muted) return;
 
-      const json = this.wasm.push_mic_samples(e.data as Float32Array);
-      const events = JSON.parse(json) as { kind: string; data: any }[];
-      for (const ev of events) {
-        if (ev.kind === "Text") this.cb.onText(ev.data);
-        if (ev.kind === "Drawing") this.cb.onDrawing(ev.data);
-        if (ev.kind === "Status") this.cb.onStatus(ev.data);
-        if (ev.kind === "Error") this.cb.onError(ev.data);
+      const json = this.wasm.push_mic_samples(chunk);
+      const events = JSON.parse(json) as SonicEvent[];
+      if (events.length > 0) this.dispatchEvents(events);
+
+      const now = performance.now();
+      if (now - this.lastTelMs >= 50) {
+        this.lastTelMs = now;
+        this.cb.onTelemetry(JSON.parse(this.wasm.get_telemetry()) as RxTelemetry);
       }
     };
 
@@ -254,19 +505,113 @@ export class SonicBackend {
 
     this.rgbTimer = window.setInterval(() => {
       if (this.analogMode && this.wasm) {
-        this.cb.onRgbFrame(this.wasm.get_rgb_frame());
+        this.cb.onRgbFrame(this.wasm.get_rgb_frame(), this.wasm.rgb_row_progress());
       }
     }, 60);
   }
 
-  async sendText(text: string): Promise<number> {
-    if (isTauri()) return this.tauriInvoke("send_encrypted_text", { text });
-    const pcm: Float32Array = this.wasm.encode_text(
+  async sendTextTactical(
+    text: string,
+    opts: { ttlSecs: number; duress: boolean; flash: boolean; coverText: string }
+  ): Promise<number> {
+    if (isTauri()) {
+      return this.tauriInvoke("send_text_tactical", {
+        text,
+        ttlSecs: opts.ttlSecs,
+        duress: opts.duress,
+        flash: opts.flash,
+        coverText: opts.coverText,
+      });
+    }
+    const pcm: Float32Array = this.wasm.encode_text_tactical(
       text,
+      opts.ttlSecs,
+      opts.duress,
+      opts.flash,
+      opts.coverText,
       this.audioCtx!.sampleRate
     );
     this.playWebPcm(pcm);
-    return Math.round(pcm.length / 480);
+    return Math.round((pcm.length / this.audioCtx!.sampleRate) * 10) / 10;
+  }
+
+  async sendBeacon(code: string, duress: boolean, ttlSecs: number): Promise<void> {
+    if (isTauri()) {
+      await this.tauriInvoke("send_beacon", { code, duress, ttlSecs });
+      return;
+    }
+    const pcm: Float32Array = this.wasm.encode_beacon(
+      code,
+      duress,
+      ttlSecs,
+      this.audioCtx!.sampleRate
+    );
+    this.playWebPcm(pcm);
+  }
+
+  async sendFileDrop(
+    filename: string,
+    bytes: Uint8Array,
+    ttlSecs: number
+  ): Promise<number> {
+    if (isTauri()) {
+      return this.tauriInvoke("send_file_drop", {
+        filename,
+        bytes: Array.from(bytes),
+        ttlSecs,
+      });
+    }
+    const pcm: Float32Array = this.wasm.encode_file_drop(
+      filename,
+      bytes,
+      ttlSecs,
+      this.audioCtx!.sampleRate
+    );
+    this.playWebPcm(pcm);
+    return Math.round((pcm.length / this.audioCtx!.sampleRate) * 10) / 10;
+  }
+
+  async sendGridPin(
+    lat: number,
+    lon: number,
+    altM: number,
+    label: string,
+    ttlSecs: number,
+    duress: boolean
+  ): Promise<number> {
+    if (isTauri()) {
+      return this.tauriInvoke("send_grid_pin", {
+        lat,
+        lon,
+        altM,
+        label,
+        ttlSecs,
+        duress,
+      });
+    }
+    const pcm: Float32Array = this.wasm.encode_grid_pin(
+      lat,
+      lon,
+      altM,
+      label,
+      ttlSecs,
+      duress,
+      this.audioCtx!.sampleRate
+    );
+    this.playWebPcm(pcm);
+    return Math.round((pcm.length / this.audioCtx!.sampleRate) * 10) / 10;
+  }
+
+  async sendAck(ackedSeq: number): Promise<void> {
+    if (isTauri()) {
+      await this.tauriInvoke("send_ack", { ackedSeq });
+      return;
+    }
+    const pcm: Float32Array = this.wasm.encode_ack(
+      ackedSeq,
+      this.audioCtx!.sampleRate
+    );
+    this.playWebPcm(pcm);
   }
 
   async sendStrokes(strokes: StrokePoint[]): Promise<void> {
@@ -292,5 +637,70 @@ export class SonicBackend {
       this.audioCtx!.sampleRate
     );
     this.playWebPcm(pcm);
+  }
+
+  async exportTextWav(
+    text: string,
+    opts: { ttlSecs: number; duress: boolean; flash: boolean; coverText: string }
+  ): Promise<Uint8Array> {
+    if (isTauri()) {
+      const arr = await this.tauriInvoke<number[]>("export_text_wav", {
+        text,
+        ttlSecs: opts.ttlSecs,
+        duress: opts.duress,
+        flash: opts.flash,
+        coverText: opts.coverText,
+      });
+      return new Uint8Array(arr);
+    }
+    return this.wasm.export_text_wav(
+      text,
+      opts.ttlSecs,
+      opts.duress,
+      opts.flash,
+      opts.coverText
+    );
+  }
+
+  async embedTextInWavCarrier(
+    carrierWav: Uint8Array,
+    text: string,
+    opts: { ttlSecs: number; duress: boolean; flash: boolean; coverText: string }
+  ): Promise<Uint8Array> {
+    if (isTauri()) {
+      const arr = await this.tauriInvoke<number[]>("embed_text_in_wav_carrier", {
+        carrierWav: Array.from(carrierWav),
+        text,
+        ttlSecs: opts.ttlSecs,
+        duress: opts.duress,
+        flash: opts.flash,
+        coverText: opts.coverText,
+      });
+      return new Uint8Array(arr);
+    }
+    return this.wasm.embed_text_in_wav_carrier(
+      carrierWav,
+      text,
+      opts.ttlSecs,
+      opts.duress,
+      opts.flash,
+      opts.coverText
+    );
+  }
+
+  async decodeWavBytes(bytes: Uint8Array): Promise<void> {
+    let events: SonicEvent[];
+    if (isTauri()) {
+      events = await this.tauriInvoke<SonicEvent[]>("decode_wav_bytes", {
+        wavBytes: Array.from(bytes),
+      });
+    } else {
+      events = JSON.parse(this.wasm.decode_wav_bytes(bytes)) as SonicEvent[];
+    }
+    if (events.length === 0) {
+      this.cb.onError("WAV contained no matching keyed preamble/packet for active key.");
+    } else {
+      this.dispatchEvents(events);
+    }
   }
 }

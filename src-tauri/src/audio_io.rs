@@ -1,8 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use soniclink_core::crypto::MasterKey;
-use soniclink_core::modem::AudioBand;
-use soniclink_core::rx::{DecodedPacket, FskReceiver, RgbSstvReceiver};
+use soniclink_core::engine::SonicEngine;
 use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -14,16 +12,9 @@ pub enum AudioCommand {
     StopTx,
     StartMic,
     StopMic,
-    SetBand(AudioBand),
-    SetMode(RxMode),
     SetLoopback(bool),
-    UpdateKey(MasterKey),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RxMode {
-    Digital,
-    AnalogRgb,
+    SetAnalogMode(bool),
+    RunCalibrationProbe,
 }
 
 #[derive(Clone)]
@@ -33,7 +24,7 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
-    pub fn spawn(app: AppHandle, initial_key: MasterKey) -> Self {
+    pub fn spawn(app: AppHandle, engine: Arc<Mutex<SonicEngine>>) -> Self {
         let host = cpal::default_host();
         let default_sr = host
             .default_output_device()
@@ -44,36 +35,47 @@ impl AudioEngineHandle {
         let (tx, rx) = mpsc::channel::<AudioCommand>();
 
         thread::spawn(move || {
-            run_audio_thread(app, rx, initial_key);
+            run_audio_thread(app, rx, engine, default_sr);
         });
 
-        Self { tx, sample_rate: default_sr }
+        Self {
+            tx,
+            sample_rate: default_sr,
+        }
     }
 
     pub fn send(&self, cmd: AudioCommand) -> Result<(), String> {
-        self.tx.send(cmd).map_err(|e| format!("Audio thread offline: {e}"))
+        self.tx
+            .send(cmd)
+            .map_err(|e| format!("Audio thread offline: {e}"))
     }
 }
 
-fn run_audio_thread(app: AppHandle, cmd_rx: mpsc::Receiver<AudioCommand>, initial_key: MasterKey) {
+fn run_audio_thread(
+    app: AppHandle,
+    cmd_rx: mpsc::Receiver<AudioCommand>,
+    engine: Arc<Mutex<SonicEngine>>,
+    out_sr: u32,
+) {
     let host = cpal::default_host();
 
     let play_queue: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
     let _out_stream = start_output_stream(&host, play_queue.clone());
 
-    let shared_key = Arc::new(Mutex::new(initial_key));
-    let shared_band = Arc::new(Mutex::new(AudioBand::Audible));
-    let shared_mode = Arc::new(Mutex::new(RxMode::Digital));
     let mut in_stream: Option<cpal::Stream> = None;
-
+    let mut in_sr: u32 = out_sr;
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<f32>>();
-    let mut fsk_rx: Option<FskReceiver> = None;
-    let mut rgb_rx: Option<RgbSstvReceiver> = None;
     let mut last_rgb_emit = Instant::now();
+    let mut last_tel_emit = Instant::now();
+    let mut analog_mode = false;
 
     let mut loopback_mode = false;
     let mut last_tx_active: Option<Instant> = None;
     let mut was_self_muted = false;
+
+    let mut probe_until: Option<Instant> = None;
+    let mut probe_buf: Vec<f32> = Vec::new();
+    let mut temp_mic_for_probe = false;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -83,33 +85,43 @@ fn run_audio_thread(app: AppHandle, cmd_rx: mpsc::Receiver<AudioCommand>, initia
                         q.extend(samples);
                     }
                 }
-                AudioCommand::SetBand(b) => {
-                    *shared_band.lock().unwrap() = b;
-                    if let Some(rx) = fsk_rx.as_mut() {
-                        rx.set_band(b);
-                    }
-                }
-                AudioCommand::SetMode(m) => {
-                    *shared_mode.lock().unwrap() = m;
-                }
                 AudioCommand::SetLoopback(enabled) => {
                     loopback_mode = enabled;
                 }
-                AudioCommand::UpdateKey(k) => {
-                    *shared_key.lock().unwrap() = k;
+                AudioCommand::SetAnalogMode(enabled) => {
+                    analog_mode = enabled;
+                    if let Ok(mut eng) = engine.lock() {
+                        eng.set_analog_mode(enabled);
+                    }
                 }
                 AudioCommand::StartMic => {
                     if in_stream.is_none() {
                         if let Some((stream, sr)) = start_input_stream(&host, mic_tx.clone()) {
-                            let k = shared_key.lock().unwrap().clone();
-                            let b = *shared_band.lock().unwrap();
-                            fsk_rx = Some(FskReceiver::new(sr, b));
-                            rgb_rx = Some(RgbSstvReceiver::new(sr, &k));
+                            in_sr = sr;
+                            if let Ok(mut eng) = engine.lock() {
+                                eng.set_rx_sample_rate(sr);
+                            }
                             in_stream = Some(stream);
+                            temp_mic_for_probe = false;
                             let _ = app.emit("mic-status", format!("Listening ({sr} Hz)"));
                         } else {
                             let _ = app.emit("mic-status", "Mic failed to open");
                         }
+                    }
+                }
+                AudioCommand::RunCalibrationProbe => {
+                    if in_stream.is_none() {
+                        if let Some((stream, sr)) = start_input_stream(&host, mic_tx.clone()) {
+                            in_sr = sr;
+                            in_stream = Some(stream);
+                            temp_mic_for_probe = true;
+                        }
+                    }
+                    probe_buf.clear();
+                    probe_until = Some(Instant::now() + Duration::from_millis(550));
+                    let chirp = SonicEngine::generate_calibration_chirp(out_sr);
+                    if let Ok(mut q) = play_queue.lock() {
+                        q.extend(chirp);
                     }
                 }
                 AudioCommand::StopTx => {
@@ -122,65 +134,65 @@ fn run_audio_thread(app: AppHandle, cmd_rx: mpsc::Receiver<AudioCommand>, initia
                 }
                 AudioCommand::StopMic => {
                     in_stream = None;
-                    while mic_rx.try_recv().is_ok() {} // flush any buffered mic static
+                    temp_mic_for_probe = false;
+                    while mic_rx.try_recv().is_ok() {}
                     let _ = app.emit("mic-status", "Mic Off");
                 }
             }
         }
 
         // Acoustic Echo Self-Mute: pause mic while TX is playing + 320ms room reverb tail
-        let tx_active = !play_queue.lock().unwrap().is_empty();
+        let tx_active = play_queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
         if tx_active {
             last_tx_active = Some(Instant::now());
         }
         let self_muted = !loopback_mode
+            && probe_until.is_none()
             && last_tx_active.map_or(false, |t| t.elapsed() < Duration::from_millis(320));
 
         if self_muted != was_self_muted {
             was_self_muted = self_muted;
             let _ = app.emit("tx-mute-state", self_muted);
             if self_muted {
-                if let Some(fsk) = fsk_rx.as_mut() {
-                    fsk.reset_sync();
+                if let Ok(mut eng) = engine.lock() {
+                    eng.reset_rx();
                 }
             }
         }
 
         while let Ok(mono_samples) = mic_rx.try_recv() {
+            if let Some(deadline) = probe_until {
+                probe_buf.extend_from_slice(&mono_samples);
+                if Instant::now() >= deadline {
+                    let report = SonicEngine::analyze_calibration_samples(&probe_buf, in_sr);
+                    let _ = app.emit("calibration-result", &report);
+                    probe_buf.clear();
+                    probe_until = None;
+                    if temp_mic_for_probe {
+                        in_stream = None;
+                        temp_mic_for_probe = false;
+                    }
+                }
+                continue;
+            }
+
             if self_muted {
                 continue;
             }
-            let key = shared_key.lock().unwrap().clone();
-            let mode = *shared_mode.lock().unwrap();
-
-            if let Some(fsk) = fsk_rx.as_mut() {
-                for res in fsk.push_samples(&mono_samples, &key) {
-                    match res {
-                        Ok(DecodedPacket::Text(text)) => {
-                            let _ = app.emit("rx-text", text);
-                        }
-                        Ok(DecodedPacket::DrawingStrokes(pts)) => {
-                            let _ = app.emit("rx-drawing", pts);
-                        }
-                        Ok(DecodedPacket::RgbFrameNonce(nonce)) => {
-                            if let Some(rgb) = rgb_rx.as_mut() {
-                                rgb.arm_with_nonce(&key, &nonce);
-                                let _ = app.emit("rx-status", "Encrypted RGB Frame Nonce Authenticated!");
-                            }
-                        }
-                        Err(err) => {
-                            let _ = app.emit("rx-error", err);
-                        }
-                    }
+            if let Ok(mut eng) = engine.lock() {
+                let events = eng.push_mic_samples(&mono_samples);
+                if !events.is_empty() {
+                    let _ = app.emit("rx-events", &events);
                 }
-            }
-
-            if mode == RxMode::AnalogRgb {
-                if let Some(rgb) = rgb_rx.as_mut() {
-                    if rgb.push_samples(&mono_samples) && last_rgb_emit.elapsed() >= Duration::from_millis(50) {
-                        let _ = app.emit("rx-rgb-frame", &rgb.canvas_rgb);
-                        last_rgb_emit = Instant::now();
+                if last_tel_emit.elapsed() >= Duration::from_millis(50) {
+                    let _ = app.emit("rx-telemetry", eng.telemetry());
+                    last_tel_emit = Instant::now();
+                }
+                if last_rgb_emit.elapsed() >= Duration::from_millis(60) {
+                    if analog_mode {
+                        let _ = app.emit("rx-rgb-frame", eng.get_rgb_frame());
                     }
+                    last_rgb_emit = Instant::now();
                 }
             }
         }
@@ -189,7 +201,10 @@ fn run_audio_thread(app: AppHandle, cmd_rx: mpsc::Receiver<AudioCommand>, initia
     }
 }
 
-fn start_output_stream(host: &cpal::Host, queue: Arc<Mutex<VecDeque<f32>>>) -> Option<cpal::Stream> {
+fn start_output_stream(
+    host: &cpal::Host,
+    queue: Arc<Mutex<VecDeque<f32>>>,
+) -> Option<cpal::Stream> {
     let device = host.default_output_device()?;
     let config = device.default_output_config().ok()?;
     let channels = config.channels() as usize;
@@ -198,10 +213,13 @@ fn start_output_stream(host: &cpal::Host, queue: Arc<Mutex<VecDeque<f32>>>) -> O
         SampleFormat::F32 => device.build_output_stream(
             &config.into(),
             move |data: &mut [f32], _| {
-                let mut q = queue.lock().unwrap();
-                for frame in data.chunks_mut(channels) {
-                    let s = q.pop_front().unwrap_or(0.0);
-                    for ch in frame.iter_mut() { *ch = s; }
+                if let Ok(mut q) = queue.lock() {
+                    for frame in data.chunks_mut(channels) {
+                        let s = q.pop_front().unwrap_or(0.0);
+                        for ch in frame.iter_mut() {
+                            *ch = s;
+                        }
+                    }
                 }
             },
             |err| eprintln!("Audio output error: {err}"),
@@ -210,23 +228,47 @@ fn start_output_stream(host: &cpal::Host, queue: Arc<Mutex<VecDeque<f32>>>) -> O
         SampleFormat::I16 => device.build_output_stream(
             &config.into(),
             move |data: &mut [i16], _| {
-                let mut q = queue.lock().unwrap();
-                for frame in data.chunks_mut(channels) {
-                    let s = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    for ch in frame.iter_mut() { *ch = s; }
+                if let Ok(mut q) = queue.lock() {
+                    for frame in data.chunks_mut(channels) {
+                        let s = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0)
+                            * i16::MAX as f32) as i16;
+                        for ch in frame.iter_mut() {
+                            *ch = s;
+                        }
+                    }
+                }
+            },
+            |err| eprintln!("Audio output error: {err}"),
+            None,
+        ),
+        SampleFormat::U8 => device.build_output_stream(
+            &config.into(),
+            move |data: &mut [u8], _| {
+                if let Ok(mut q) = queue.lock() {
+                    for frame in data.chunks_mut(channels) {
+                        let s = ((q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 127.0) + 128.0)
+                            as u8;
+                        for ch in frame.iter_mut() {
+                            *ch = s;
+                        }
+                    }
                 }
             },
             |err| eprintln!("Audio output error: {err}"),
             None,
         ),
         _ => return None,
-    }.ok()?;
+    }
+    .ok()?;
 
     stream.play().ok()?;
     Some(stream)
 }
 
-fn start_input_stream(host: &cpal::Host, tx: mpsc::Sender<Vec<f32>>) -> Option<(cpal::Stream, u32)> {
+fn start_input_stream(
+    host: &cpal::Host,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> Option<(cpal::Stream, u32)> {
     let device = host.default_input_device()?;
     let config = device.default_input_config().ok()?;
     let sr = config.sample_rate().0;
@@ -245,14 +287,30 @@ fn start_input_stream(host: &cpal::Host, tx: mpsc::Sender<Vec<f32>>) -> Option<(
         SampleFormat::I16 => device.build_input_stream(
             &config.into(),
             move |data: &[i16], _| {
-                let mono: Vec<f32> = data.chunks(channels).map(|f| f[0] as f32 / i16::MAX as f32).collect();
+                let mono: Vec<f32> = data
+                    .chunks(channels)
+                    .map(|f| f[0] as f32 / i16::MAX as f32)
+                    .collect();
+                let _ = tx.send(mono);
+            },
+            |err| eprintln!("Mic input error: {err}"),
+            None,
+        ),
+        SampleFormat::U8 => device.build_input_stream(
+            &config.into(),
+            move |data: &[u8], _| {
+                let mono: Vec<f32> = data
+                    .chunks(channels)
+                    .map(|f| (f[0] as f32 - 128.0) / 128.0)
+                    .collect();
                 let _ = tx.send(mono);
             },
             |err| eprintln!("Mic input error: {err}"),
             None,
         ),
         _ => return None,
-    }.ok()?;
+    }
+    .ok()?;
 
     stream.play().ok()?;
     Some((stream, sr))

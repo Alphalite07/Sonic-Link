@@ -3,128 +3,314 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>SONICLINK // Encrypted Acoustic Modem</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <title>SONICLINK MK-II // AEGIS Acoustic COMSEC</title>
   <link rel="stylesheet" href="/src/styles.css" />
 </head>
 <body>
-  <header>
-    <div>
-      <h1>// SONICLINK</h1>
-      <span id="runtimeSub" class="sub">XChaCha20-Poly1305 &bull; RS(255,223) &bull; X25519 &bull; RGB SSTV</span>
+  <!-- TOP TACTICAL COMMAND BAR -->
+  <header class="card header-bar">
+    <div class="brand">
+      <div class="brand-row">
+        <span class="pulse-dot" id="rxLed"></span>
+        <h1>SONICLINK MK-II // AEGIS</h1>
+        <span id="micBadge" class="badge">Mic Off</span>
+        <span id="muteBadge" class="badge warn hidden">SELF-MUTED (TX)</span>
+      </div>
+      <span id="runtimeSub" class="sub">XChaCha20-Poly1305 &bull; Dynamic Per-Symbol FHSS &bull; Forward-Secret Ratchet &bull; RS(255,223)</span>
     </div>
     <div class="controls">
-      <label class="toggle" title="Allow mic to hear your own speakers for solo testing">
+      <label class="toggle" title="Allow mic to hear your own speakers for single-device testing">
         <input type="checkbox" id="chkLoopback" />
-        <span>Loopback Test</span>
+        <span>Loopback</span>
       </label>
-      <label class="toggle">
+      <label class="toggle" title="Near-silent 17.3–19.9 kHz ultrasonic carrier (requires 48 kHz hardware)">
         <input type="checkbox" id="chkUltrasonic" />
-        <span>Ultrasonic (18–19.8 kHz)</span>
+        <span>Ultrasonic</span>
       </label>
-      <button id="btnMic" class="primary">Start Receiver (Mic)</button>
-      <button id="btnStopAll" class="danger">STOP ALL</button>
-      <span id="micBadge" class="badge">Mic Off</span>
-      <span id="muteBadge" class="badge hidden" style="background:#4a2b08;color:#ffb703;">SELF-MUTED (TX)</span>
+      <label class="toggle" title="Dual-band parallel 16-FSK (~140 bps) vs Single-band Long-Range (+6 dB SNR)">
+        <input type="checkbox" id="chkTurbo" checked />
+        <span>Turbo FHSS</span>
+      </label>
+      <label class="toggle" title="LPI Acoustic Cloak: masks tones inside natural band-notched pink rain noise">
+        <input type="checkbox" id="chkCloak" />
+        <span>LPI Cloak</span>
+      </label>
+      <label class="toggle" title="Automatically transmit encrypted delivery confirmation upon verified receipt">
+        <input type="checkbox" id="chkAutoAck" />
+        <span>Auto-ACK</span>
+      </label>
+      <label class="toggle" title="Acoustic Mesh Relay: re-broadcast incoming verified messages once to extend range">
+        <input type="checkbox" id="chkRelay" />
+        <span>Mesh Relay</span>
+      </label>
+      <button id="btnMic" class="primary">Start Receiver</button>
+      <button id="btnStopAll">STOP</button>
+      <button id="btnPanic" class="danger" title="Ctrl+Shift+X: Immediately zeroize all keys, ratchets, and logs">PANIC ZEROIZE</button>
     </div>
   </header>
 
-  <!-- KEY VAULT + X25519 QR PAIRING -->
+  <!-- LIVE SIGINT WATERFALL & TELEMETRY -->
+  <section class="card sigint-strip">
+    <div class="sigint-meta">
+      <div class="row">
+        <span class="pill" id="telState">RX: IDLE</span>
+        <span class="pill cyan" id="telSnr">SNR: -- dB</span>
+        <span class="pill" id="telBand">1000–3590 Hz</span>
+        <span class="pill green" id="telRatchet">RATCHET: ON • TX #0</span>
+        <button id="btnProbeHw" class="mini" title="Test speaker/mic frequency response across 2.0 kHz vs 18.5 kHz">Probe Hardware</button>
+      </div>
+      <span class="sub" id="telSyncHz">KEYED SYNC: --</span>
+    </div>
+    <canvas id="waterfallCanvas" width="760" height="84"></canvas>
+  </section>
+
+  <!-- AEGIS KEY VAULT + CHAMELEON COVER + X25519 QR/ACOUSTIC PAIRING -->
   <section class="vault card">
     <div class="row">
-      <input id="inpPass" type="password" placeholder="Passphrase (Argon2id), 64-hex PSK, or paste Peer X25519 QR..." />
-      <button id="btnDerive">Lock Passphrase</button>
+      <input id="inpCallsign" type="text" maxlength="8" value="VIPER-01" placeholder="Callsign" style="max-width:110px;" />
+      <input id="inpPass" type="password" placeholder="Mission Passphrase (Argon2id), 64-hex PSK, or Peer X25519 QR..." />
+      <button id="btnDerive">Lock Key</button>
       <button id="btnGenPsk">Gen PSK</button>
       <button id="btnImportPsk">Import PSK</button>
-      <button id="btnOpenQr" class="primary">X25519 QR Pair</button>
+      <button id="btnOpenQr" class="primary">X25519 Pair</button>
+      <button id="btnToggleCover">Chameleon Vault</button>
       <span id="keyFp" class="badge green">KEY: DEFAULT</span>
     </div>
+
+    <div class="row vault-opts">
+      <label class="toggle">
+        <input type="checkbox" id="chkRatchet" checked />
+        <span>Forward-Secret Ratchet + Anti-Replay</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="chkPadding" checked />
+        <span>Const-Length Padding (Traffic-Flow Shield)</span>
+      </label>
+      <label class="sub">Dead-Man Wipe:
+        <select id="selDeadMan">
+          <option value="0" selected>Off</option>
+          <option value="120">2m Idle</option>
+          <option value="300">5m Idle</option>
+          <option value="900">15m Idle</option>
+        </select>
+      </label>
+      <span id="deadManBadge" class="badge hidden">IDLE WIPE: --</span>
+      <button id="btnResync" class="mini">Resync Ratchet</button>
+    </div>
+
     <div id="pskDisplay" class="psk hidden"></div>
 
-    <!-- Collapsible X25519 QR Pairing Drawer -->
-    <div id="qrDrawer" class="grid hidden" style="margin-top:8px;border-top:1px solid var(--border);padding-top:12px;">
-      <div class="center" style="display:flex;flex-direction:column;gap:8px;">
-        <h2>1. Your Ephemeral X25519 QR</h2>
+    <!-- Collapsible Chameleon Cover Key Drawer -->
+    <div id="coverDrawer" class="row hidden drawer-line">
+      <span class="sub">Chameleon Cover Key (Plausible Deniability):</span>
+      <input id="inpCoverPass" type="password" placeholder="Optional Cover Passphrase (blank to clear)..." />
+      <button id="btnSetCover">Arm Cover Key</button>
+      <span id="coverBadge" class="badge">COVER: OFF</span>
+    </div>
+
+    <!-- Collapsible X25519 QR & Camera-Free Acoustic Pairing Drawer -->
+    <div id="qrDrawer" class="grid hidden drawer-line">
+      <div class="center col">
+        <h2>1. Your Ephemeral X25519 Keypair</h2>
         <canvas id="myQrCanvas" style="background:#fff;padding:6px;border-radius:8px;"></canvas>
         <div class="row">
           <button id="btnNewX25519">Rotate Keypair</button>
           <button id="btnCopyMyQr">Copy PubKey</button>
+          <button id="btnSendX25519Audio" class="primary" title="Pair purely via sound with zero camera needed">Audio Broadcast PubKey</button>
         </div>
       </div>
-      <div class="center" style="display:flex;flex-direction:column;gap:8px;">
-        <h2>2. Scan Peer's QR (or Paste)</h2>
-        <video id="qrVideo" playsinline style="width:200px;height:200px;object-fit:cover;border-radius:8px;background:#000;border:1px solid var(--border);"></video>
+      <div class="center col">
+        <h2>2. Scan Peer QR, Paste, or Listen Over Mic</h2>
+        <video id="qrVideo" playsinline style="width:190px;height:190px;object-fit:cover;border-radius:8px;background:#000;border:1px solid var(--border);"></video>
         <div class="row">
-          <button id="btnStartScan" class="primary">Start Camera Scan</button>
-          <button id="btnPairPasted">Pair From Input Box</button>
+          <button id="btnStartScan" class="primary">Camera Scan</button>
+          <button id="btnPairPasted">Pair Input</button>
         </div>
-        <span id="qrStatus" class="sub">Both phones scan each other &rarr; instant 256-bit ECDH key!</span>
+        <div id="acousticPeerBanner" class="row hidden">
+          <span id="acousticPeerText" class="badge green"></span>
+          <button id="btnAcceptAcousticPeer" class="primary mini">Accept Acoustic Pair</button>
+        </div>
+        <span id="qrStatus" class="sub">Camera QR or Audio Broadcast &rarr; instant 256-bit ECDH key!</span>
       </div>
     </div>
   </section>
 
   <!-- MODE TABS -->
   <nav class="tabs">
-    <button class="tab active" data-tab="digital">1. Encrypted Text / ASCII</button>
-    <button class="tab" data-tab="rgb">2. Encrypted Color RGB Static</button>
-    <button class="tab" data-tab="draw">3. Live Acoustic Drawing Pad</button>
+    <button class="tab active" data-tab="digital">1. COMMS // Encrypted Burst</button>
+    <button class="tab" data-tab="rgb">2. SSTV // Scrambled RGB</button>
+    <button class="tab" data-tab="draw">3. TAC-PAD // Live Vector</button>
+    <button class="tab" data-tab="audit">4. CRYPTO // AEGIS Audit</button>
   </nav>
 
-  <!-- TAB 1: DIGITAL TEXT + ASCII -->
+  <!-- TAB 1: DIGITAL COMMS + STEGO WAV + FILE DROP + GRID PIN -->
   <main id="panel-digital" class="grid">
     <div class="card">
-      <h2>Transmitter (FHSS + AEAD + FEC)</h2>
-      <textarea id="txText" rows="6" placeholder="Secret message or convert an image to ASCII..."></textarea>
-      <div class="row">
-        <label class="sub">Image &rarr; ASCII:</label>
-        <input type="file" id="fileAscii" accept="image/*" />
-      </div>
-      <div class="row">
-        <button id="btnSendText" class="primary">Encrypt &amp; Transmit</button>
+      <div class="row space-between">
+        <h2>Tactical Transmitter (Dynamic FHSS + AEAD + RS-FEC)</h2>
         <span id="txTextStatus" class="sub">Ready</span>
       </div>
+
+      <!-- Tactical Brevity Quick-Chips -->
+      <div class="row brevity-row">
+        <span class="sub">Flash Brevity:</span>
+        <button class="mini brevity" data-code="SITREP?">SITREP?</button>
+        <button class="mini brevity" data-code="EXTRACTION READY">EXFIL</button>
+        <button class="mini brevity" data-code="HOLD POSITION">HOLD</button>
+        <button class="mini brevity" data-code="RTB NOW">RTB</button>
+        <button class="mini brevity danger-outline" data-code="ABORT // COMPROMISED">ABORT</button>
+        <button id="btnToggleGrid" class="mini">Grid Pin</button>
+      </div>
+
+      <!-- Collapsible GPS / Tactical Grid Pin Bar -->
+      <div id="gridDrawer" class="row hidden drawer-line">
+        <input id="inpLat" type="text" placeholder="Lat (e.g. 37.7749)" style="max-width:130px;" />
+        <input id="inpLon" type="text" placeholder="Lon (e.g. -122.4194)" style="max-width:130px;" />
+        <input id="inpGridLabel" type="text" placeholder="Label (LZ ALPHA)" style="max-width:130px;" />
+        <button id="btnGpsFill" class="mini">Use GPS</button>
+        <button id="btnSendGrid" class="primary mini">Send Grid</button>
+      </div>
+
+      <textarea id="txText" rows="5" placeholder="Classified tactical message, coordinates, or Image → ASCII..."></textarea>
+
+      <div id="coverInputWrap" class="hidden">
+        <input id="txCoverText" type="text" placeholder="Chameleon Cover Story (what coerced/cover-key holders see)..." />
+      </div>
+
+      <div class="row opsec-row">
+        <label class="sub">Burn TTL:
+          <select id="selTtl">
+            <option value="0">Persist</option>
+            <option value="15">15s Burn</option>
+            <option value="30" selected>30s Burn</option>
+            <option value="60">60s Burn</option>
+            <option value="300">5m Burn</option>
+          </select>
+        </label>
+        <label class="toggle"><input type="checkbox" id="chkFlash" /><span>Flash Alert</span></label>
+        <label class="toggle warn-txt"><input type="checkbox" id="chkDuress" /><span>Silent Duress</span></label>
+      </div>
+
+      <div class="row">
+        <button id="btnSendText" class="primary">Encrypt &amp; Transmit</button>
+        <button id="btnExportWav">Export .WAV</button>
+        <label class="file-btn" title="Hide encrypted ultrasonic FHSS inside any ordinary .wav audio file">
+          <span>Hide in .WAV</span>
+          <input type="file" id="fileStegoCarrier" accept=".wav,audio/wav" hidden />
+        </label>
+        <label class="file-btn">
+          <span>Decode .WAV</span>
+          <input type="file" id="fileWav" accept=".wav,audio/wav" hidden />
+        </label>
+        <label class="file-btn" title="Transmit any small file (<= 4 KB) purely over sound">
+          <span>Drop File (&le;4KB)</span>
+          <input type="file" id="fileDropTx" hidden />
+        </label>
+        <label class="file-btn">
+          <span>Img &rarr; ASCII</span>
+          <input type="file" id="fileAscii" accept="image/*" hidden />
+        </label>
+      </div>
     </div>
+
     <div class="card">
-      <h2>Verified Receiver Terminal</h2>
-      <pre id="rxTerminal">Waiting for authenticated acoustic packets...</pre>
-      <button id="btnClearTerm">Clear Log</button>
+      <div class="row space-between">
+        <h2>Verified Receiver Terminal</h2>
+        <div class="row">
+          <button id="btnSealLog" class="mini" title="Export encrypted .soniclog archive">Seal Log</button>
+          <label class="file-btn mini" style="padding:4px 8px;font-size:0.7rem;" title="Decrypt a .soniclog archive with active Mission Key">
+            <span>Open .soniclog</span>
+            <input type="file" id="fileOpenLog" accept=".soniclog" hidden />
+          </label>
+          <button id="btnClearTerm" class="mini">Scrub Feed</button>
+        </div>
+      </div>
+      <div id="rxFeed" class="rx-feed">
+        <div class="empty-feed">Listening for authenticated acoustic transmissions...</div>
+      </div>
     </div>
   </main>
 
   <!-- TAB 2: ENCRYPTED COLOR RGB SSTV -->
   <main id="panel-rgb" class="grid hidden">
     <div class="card center">
-      <h2>Color TX (48x48 Scrambled RGB)</h2>
+      <h2>Color TX (48x48 Key-Scrambled RGB)</h2>
       <canvas id="txRgbCanvas" class="pixel-screen" width="48" height="48"></canvas>
-      <input type="file" id="fileRgb" accept="image/*" />
       <div class="row">
-        <button id="btnColorPattern">Color Test Card</button>
+        <label class="file-btn">
+          <span>Load Image</span>
+          <input type="file" id="fileRgb" accept="image/*" hidden />
+        </label>
+        <button id="btnColorPattern">Test Card</button>
         <button id="btnSendRgb" class="primary">Broadcast Encrypted RGB</button>
       </div>
-      <span id="txRgbStatus" class="sub">Keyed Row/Channel/Pixel/Polarity Scrambling</span>
+      <span id="txRgbStatus" class="sub">Keyed Row / Channel / Pixel / Polarity Scrambling</span>
     </div>
     <div class="card center">
       <h2>Live Color Static RX</h2>
       <canvas id="rxRgbCanvas" class="pixel-screen" width="48" height="48"></canvas>
-      <button id="btnClearRgb">Clear Static Screen</button>
-      <span id="rxRgbStatus" class="sub">Without the key, this stays pure rainbow static</span>
+      <div class="progress-wrap"><div id="rgbProgressBar" class="progress-fill" style="width:0%"></div></div>
+      <span id="rgbRowLabel" class="sub">Scanline Row: 0 / 48</span>
+      <div class="row">
+        <button id="btnClearRgb">Clear Screen</button>
+        <button id="btnSimulateWrongKey">Simulate Eavesdropper View</button>
+      </div>
+      <span id="rxRgbStatus" class="sub">Without the key, adversaries see pure rainbow static</span>
     </div>
   </main>
 
   <!-- TAB 3: LIVE ACOUSTIC DRAWING PAD -->
   <main id="panel-draw" class="grid hidden">
     <div class="card center">
-      <h2>Live Doodle TX (Auto-Streams via Sound)</h2>
-      <canvas id="txDrawCanvas" class="draw-pad" width="256" height="256"></canvas>
+      <h2>Live Tactical Map / Doodle TX</h2>
+      <div class="pad-wrap">
+        <canvas id="txDrawCanvas" class="draw-pad" width="256" height="256"></canvas>
+        <canvas id="txGridOverlay" class="grid-overlay hidden" width="256" height="256"></canvas>
+      </div>
       <div class="row" id="paletteRow"></div>
       <div class="row">
-        <button id="btnClearTxDraw">Clear Pad</button>
+        <label class="toggle"><input type="checkbox" id="chkTacGrid" /><span>A1–H8 Grid</span></label>
+        <button id="btnUndoDraw" class="mini">Undo</button>
+        <button id="btnClearTxDraw" class="mini">Clear Pad</button>
         <span id="txDrawStatus" class="sub">Draw to stream encrypted 3-byte vector bursts</span>
       </div>
     </div>
     <div class="card center">
-      <h2>Live Decoded Drawing RX</h2>
-      <canvas id="rxDrawCanvas" class="draw-pad" width="256" height="256"></canvas>
-      <button id="btnClearRxDraw">Clear Canvas</button>
+      <h2>Live Decoded Tactical Pad RX</h2>
+      <div class="pad-wrap">
+        <canvas id="rxDrawCanvas" class="draw-pad" width="256" height="256"></canvas>
+        <canvas id="rxGridOverlay" class="grid-overlay hidden" width="256" height="256"></canvas>
+      </div>
+      <div class="row">
+        <button id="btnClearRxDraw" class="mini">Clear Canvas</button>
+        <button id="btnExportRxDraw" class="mini">Save PNG</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- TAB 4: CRYPTO & RF AUDIT + SELF-DIAGNOSTICS -->
+  <main id="panel-audit" class="grid hidden">
+    <div class="card">
+      <div class="row space-between">
+        <h2>Live AEGIS COMSEC Audit</h2>
+        <div class="row">
+          <button id="btnRefreshAudit" class="mini">Refresh</button>
+          <button id="btnRunSelfTest" class="primary mini">Run AEGIS Self-Test</button>
+        </div>
+      </div>
+      <pre id="auditDump" class="audit-pre">Loading cryptographic telemetry...</pre>
+      <div id="selfTestResults" class="rx-feed hidden" style="min-height:110px;"></div>
+    </div>
+    <div class="card">
+      <h2>Military Threat-Model Guarantees</h2>
+      <ul class="spec-list">
+        <li><b>Forward-Secret Ratchet:</b> Per-packet HKDF-SHA256 chain keys with instant zeroize-on-consume and 32-step skip-ahead + anti-replay shield.</li>
+        <li><b>Dynamic Per-Symbol FHSS:</b> Keyed <code>START/END</code> sync chords + random 16-bit <code>hop_seed</code> + fresh ChaCha20 16-tone permutation on every symbol.</li>
+        <li><b>Chameleon Plausible Deniability:</b> Dual fixed-size IND-CPA slots; Cover Key unlocks the innocent layer while Mission Key unlocks classified orders.</li>
+        <li><b>Stego-WAV Ultrasonic Carrier:</b> Clears &gt;14.2 kHz harmonics in any audio file and hides encrypted 17.3–19.9 kHz FHSS inside ordinary speech/music.</li>
+        <li><b>Camera-Free Acoustic Pairing &amp; Delivery ACKs:</b> Exchange X25519 keys via sound with 8-char SAS verification and automatic encrypted delivery receipts.</li>
+      </ul>
     </div>
   </main>
 

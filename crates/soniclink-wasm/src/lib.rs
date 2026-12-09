@@ -1,157 +1,293 @@
-use rand::{rngs::OsRng, RngCore};
-use serde::Serialize;
-use soniclink_core::crypto::{encrypt_packet, KeyExchangeSession, MasterKey};
 use soniclink_core::drawing::StrokePoint;
-use soniclink_core::fec::fec_encode;
-use soniclink_core::modem::{modulate_fsk, AudioBand};
-use soniclink_core::rx::{DecodedPacket, FskReceiver, RgbSstvReceiver, FHSS_HOP_NONCE};
-use soniclink_core::sstv_rgb::modulate_encrypted_rgb_sstv;
+use soniclink_core::engine::SonicEngine;
 use wasm_bindgen::prelude::*;
-
-#[derive(Serialize)]
-#[serde(tag = "kind", content = "data")]
-enum WasmEvent {
-    Text(String),
-    Drawing(Vec<StrokePoint>),
-    Status(String),
-    Error(String),
-}
 
 #[wasm_bindgen]
 pub struct WasmSonicEngine {
-    key: MasterKey,
-    kx: Option<KeyExchangeSession>,
-    band: AudioBand,
-    analog_mode: bool,
-    fsk_rx: FskReceiver,
-    rgb_rx: RgbSstvReceiver,
+    inner: SonicEngine,
 }
 
 #[wasm_bindgen]
 impl WasmSonicEngine {
     #[wasm_bindgen(constructor)]
     pub fn new(sample_rate: u32) -> Self {
-        let key = MasterKey::from_passphrase("SONICLINK-DEFAULT", b"TACTICAL-ROOM-01")
-            .expect("default key");
         Self {
-            fsk_rx: FskReceiver::new(sample_rate, AudioBand::Audible),
-            rgb_rx: RgbSstvReceiver::new(sample_rate, &key),
-            key,
-            kx: None,
-            band: AudioBand::Audible,
-            analog_mode: false,
+            inner: SonicEngine::new(sample_rate),
         }
+    }
+
+    pub fn set_callsign(&mut self, callsign: &str) {
+        self.inner.set_callsign(callsign);
     }
 
     pub fn set_passphrase(&mut self, passphrase: &str, salt: &str) -> Result<String, JsValue> {
-        let k = MasterKey::from_passphrase(passphrase, salt.as_bytes())
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let fp = k.safety_fingerprint();
-        self.key = k;
-        Ok(fp)
+        self.inner
+            .set_passphrase(passphrase, salt)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn set_cover_passphrase(&mut self, passphrase: &str, salt: &str) -> Result<String, JsValue> {
+        self.inner
+            .set_cover_passphrase(passphrase, salt)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn generate_psk(&mut self) -> String {
-        let k = MasterKey::generate_random();
-        let hex_key = hex::encode(k.as_bytes());
-        self.key = k;
-        hex_key
+        self.inner.generate_psk()
     }
 
     pub fn import_psk(&mut self, hex_key: &str) -> Result<String, JsValue> {
-        let bytes = hex::decode(hex_key.trim()).map_err(|_| JsValue::from_str("Invalid hex key"))?;
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| JsValue::from_str("Key must be 64 hex chars"))?;
-        self.key = MasterKey::from_raw(arr);
-        Ok(self.key.safety_fingerprint())
+        self.inner
+            .import_psk(hex_key)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn init_x25519(&mut self) -> String {
-        let session = KeyExchangeSession::new();
-        let qr = session.qr_payload();
-        self.kx = Some(session);
-        qr
+        self.inner.init_x25519()
     }
 
     pub fn complete_x25519(&mut self, peer_qr: &str) -> Result<String, JsValue> {
-        let session = self.kx.take().ok_or_else(|| JsValue::from_str("Generate your QR first"))?;
-        let (new_key, fp) = session
-            .derive_session_key(peer_qr)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        self.key = new_key;
-        Ok(fp)
+        self.inner
+            .complete_x25519(peer_qr)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn set_band(&mut self, ultrasonic: bool) {
-        self.band = if ultrasonic { AudioBand::Ultrasonic } else { AudioBand::Audible };
-        self.fsk_rx.set_band(self.band);
+        self.inner.set_band(ultrasonic);
+    }
+
+    pub fn set_profile(&mut self, turbo: bool) {
+        self.inner.set_profile(turbo);
+    }
+
+    pub fn set_stealth_cloak(&mut self, enabled: bool) {
+        self.inner.set_stealth_cloak(enabled);
+    }
+
+    pub fn set_ratchet_enabled(&mut self, enabled: bool) {
+        self.inner.set_ratchet_enabled(enabled);
+    }
+
+    pub fn set_const_padding(&mut self, enabled: bool) {
+        self.inner.set_const_padding(enabled);
+    }
+
+    pub fn resync_ratchet(&mut self) {
+        self.inner.resync_ratchet();
+    }
+
+    pub fn panic_zeroize(&mut self) -> String {
+        self.inner.panic_zeroize()
     }
 
     pub fn set_analog_mode(&mut self, enabled: bool) {
-        self.analog_mode = enabled;
+        self.inner.set_analog_mode(enabled);
     }
 
     pub fn reset_rx(&mut self) {
-        self.fsk_rx.reset_sync();
+        self.inner.reset_rx();
     }
 
-    fn encode_digital(&self, payload: &[u8], sample_rate: u32) -> Result<Vec<f32>, JsValue> {
-        let enc = encrypt_packet(&self.key, payload).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let fec = fec_encode(&enc).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(modulate_fsk(&fec, &self.key, &FHSS_HOP_NONCE, self.band, sample_rate))
+    pub fn clear_rgb_canvas(&mut self) {
+        self.inner.clear_rgb_canvas();
     }
 
-    pub fn encode_text(&self, text: &str, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
-        let mut payload = Vec::with_capacity(1 + text.len());
-        payload.push(0x01);
-        payload.extend_from_slice(text.as_bytes());
-        self.encode_digital(&payload, sample_rate)
-    }
-
-    pub fn encode_strokes(&self, strokes_json: &str, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
-        let strokes: Vec<StrokePoint> =
-            serde_json::from_str(strokes_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut payload = Vec::with_capacity(1 + strokes.len() * 3);
-        payload.push(0x02);
-        for pt in strokes {
-            payload.extend_from_slice(&pt.pack());
-        }
-        self.encode_digital(&payload, sample_rate)
-    }
-
-    pub fn encode_rgb_image(&self, rgb_bytes: &[u8], sample_rate: u32) -> Result<Vec<f32>, JsValue> {
-        let mut frame_nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut frame_nonce);
-        let mut hdr = Vec::with_capacity(13);
-        hdr.push(0x03);
-        hdr.extend_from_slice(&frame_nonce);
-
-        let mut pcm = self.encode_digital(&hdr, sample_rate)?;
-        pcm.extend(vec![0.0f32; (0.120 * sample_rate as f32) as usize]);
-        pcm.extend(modulate_encrypted_rgb_sstv(rgb_bytes, &self.key, &frame_nonce, sample_rate));
+    pub fn encode_text_tactical(
+        &mut self,
+        text: &str,
+        ttl_secs: u16,
+        duress: bool,
+        flash: bool,
+        cover_text: &str,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let cover = if cover_text.trim().is_empty() {
+            None
+        } else {
+            Some(cover_text)
+        };
+        let (pcm, _) = self
+            .inner
+            .encode_text_tactical(text, ttl_secs, duress, flash, cover, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
         Ok(pcm)
     }
 
-    /// Feed raw mic PCM samples from Web Audio AudioWorklet; returns JSON array of WasmEvents.
+    pub fn encode_beacon(
+        &mut self,
+        code: &str,
+        duress: bool,
+        ttl_secs: u16,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let (pcm, _) = self
+            .inner
+            .encode_beacon(code, duress, ttl_secs, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(pcm)
+    }
+
+    pub fn encode_strokes(
+        &mut self,
+        strokes_json: &str,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let strokes: Vec<StrokePoint> =
+            serde_json::from_str(strokes_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let (pcm, _) = self
+            .inner
+            .encode_strokes(&strokes, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(pcm)
+    }
+
+    pub fn encode_rgb_image(
+        &mut self,
+        rgb_bytes: &[u8],
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        self.inner
+            .encode_rgb_image(rgb_bytes, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn export_text_wav(
+        &mut self,
+        text: &str,
+        ttl_secs: u16,
+        duress: bool,
+        flash: bool,
+        cover_text: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let cover = if cover_text.trim().is_empty() {
+            None
+        } else {
+            Some(cover_text)
+        };
+        self.inner
+            .export_text_wav(text, ttl_secs, duress, flash, cover)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn decode_wav_bytes(&mut self, wav_bytes: &[u8]) -> Result<String, JsValue> {
+        let events = self
+            .inner
+            .decode_wav_bytes(wav_bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()))
+    }
+
+    /// Feed raw mic PCM samples from Web Audio AudioWorklet; returns JSON array of SonicEvents.
     pub fn push_mic_samples(&mut self, samples: &[f32]) -> String {
-        let mut events = Vec::new();
-        for res in self.fsk_rx.push_samples(samples, &self.key) {
-            match res {
-                Ok(DecodedPacket::Text(t)) => events.push(WasmEvent::Text(t)),
-                Ok(DecodedPacket::DrawingStrokes(pts)) => events.push(WasmEvent::Drawing(pts)),
-                Ok(DecodedPacket::RgbFrameNonce(nonce)) => {
-                    self.rgb_rx.arm_with_nonce(&self.key, &nonce);
-                    events.push(WasmEvent::Status("Encrypted RGB Nonce Authenticated!".into()));
-                }
-                Err(e) => events.push(WasmEvent::Error(e)),
-            }
-        }
-        if self.analog_mode {
-            self.rgb_rx.push_samples(samples);
-        }
+        let events = self.inner.push_mic_samples(samples);
         serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
     }
 
+    pub fn get_telemetry(&self) -> String {
+        serde_json::to_string(self.inner.telemetry()).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn get_security_audit(&self) -> String {
+        serde_json::to_string(&self.inner.security_audit()).unwrap_or_else(|_| "{}".into())
+    }
+
     pub fn get_rgb_frame(&self) -> Vec<u8> {
-        self.rgb_rx.canvas_rgb.clone()
+        self.inner.get_rgb_frame()
+    }
+
+    pub fn rgb_row_progress(&self) -> usize {
+        self.inner.rgb_row_progress()
+    }
+
+    pub fn encode_x25519_audio(&mut self, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
+        let (pcm, _) = self
+            .inner
+            .encode_x25519_audio(sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(pcm)
+    }
+
+    pub fn encode_file_drop(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+        ttl_secs: u16,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let (pcm, _) = self
+            .inner
+            .encode_file_drop(filename, bytes, ttl_secs, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(pcm)
+    }
+
+    pub fn encode_grid_pin(
+        &mut self,
+        lat: f64,
+        lon: f64,
+        alt_m: f32,
+        label: &str,
+        ttl_secs: u16,
+        duress: bool,
+        sample_rate: u32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let (pcm, _) = self
+            .inner
+            .encode_grid_pin(lat, lon, alt_m, label, ttl_secs, duress, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(pcm)
+    }
+
+    pub fn encode_ack(&mut self, acked_seq: u32, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner
+            .encode_ack(acked_seq, sample_rate)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn embed_text_in_wav_carrier(
+        &mut self,
+        carrier_wav: &[u8],
+        text: &str,
+        ttl_secs: u16,
+        duress: bool,
+        flash: bool,
+        cover_text: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let cover = if cover_text.trim().is_empty() {
+            None
+        } else {
+            Some(cover_text)
+        };
+        self.inner
+            .embed_text_in_wav_carrier(carrier_wav, text, ttl_secs, duress, flash, cover)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn run_self_diagnostics(&self) -> String {
+        serde_json::to_string(&self.inner.run_self_diagnostics()).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn generate_calibration_chirp(&self, sample_rate: u32) -> Vec<f32> {
+        SonicEngine::generate_calibration_chirp(sample_rate)
+    }
+
+    pub fn analyze_calibration_samples(&self, samples: &[f32], sample_rate: u32) -> String {
+        serde_json::to_string(&SonicEngine::analyze_calibration_samples(
+            samples,
+            sample_rate,
+        ))
+        .unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn seal_mission_log(&self, log_json: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .seal_mission_log(log_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn open_mission_log(&self, sealed: &[u8]) -> Result<String, JsValue> {
+        self.inner
+            .open_mission_log(sealed)
+            .map_err(|e| JsValue::from_str(&e))
     }
 }
