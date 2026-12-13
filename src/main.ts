@@ -4,6 +4,7 @@ import {
   CalibrationReport,
   FLAG_DURESS,
   FLAG_FLASH,
+  FLAG_RELAYED,
   isTauri,
   RxTelemetry,
   SonicAckEvent,
@@ -253,23 +254,25 @@ function handleDecodedText(ev: SonicTextEvent) {
   resetDeadMan();
   maybeAutoAck(ev.seq);
 
+  const isRelayed = (ev.flags & FLAG_RELAYED) !== 0;
+  if (isRelayed) badges.push({ text: "Relayed", cls: "tag-info" });
+  // Blind single-hop rebroadcast via core (FLAG_RELAYED + seen-cache + jitter).
   if (
     $<HTMLInputElement>("chkRelay").checked &&
     !ev.is_cover_layer &&
-    !ev.text.includes("[RELAYED BY")
+    !isRelayed
   ) {
-    const myCs = $<HTMLInputElement>("inpCallsign").value || "RELAY";
-    const relayed = `${ev.text}\n[RELAYED BY ${myCs} from ${ev.callsign}]`;
+    const delay = 550 + Math.random() * 350;
     setTimeout(() => {
       backend
-        .sendTextTactical(relayed, {
+        .relayTextOnce(ev.text, {
           ttlSecs: ev.ttl_secs,
           duress: isDuress,
           flash: isFlash,
-          coverText: "",
+          alreadyRelayed: false,
         })
         .catch(() => {});
-    }, 550 + Math.random() * 350);
+    }, delay);
   }
   refreshAudit();
 }
@@ -340,7 +343,7 @@ function handleDecodedGrid(ev: SonicGridEvent) {
   appendRxCard(
     `${ev.callsign || "Unit"} · ${ts}`,
     badges,
-    `${ev.label || "Waypoint"}: ${coords}`,
+    `${ev.label || "Waypoint"}: ${coords}${gridBearingInfo(ev.lat, ev.lon)}`,
     isDuress ? "duress" : "flash",
     ev.ttl_secs,
     ev.seq,
@@ -448,6 +451,31 @@ backend.init().then(() => {
     "XChaCha20-Poly1305 · Dynamic FHSS";
   refreshAudit();
 });
+
+async function refreshAudioDevices() {
+  if (!isTauri()) return;
+  try {
+    const devs = await backend.listAudioDevices();
+    const fill = (id: string, label: string, names: string[]) => {
+      const sel = document.getElementById(id) as HTMLSelectElement | null;
+      if (!sel) return;
+      const cur = sel.value;
+      sel.innerHTML = `<option value="">${label}</option>` + names.map((n) => `<option value="${n.replace(/"/g, "&quot;")}">${n}</option>`).join("");
+      if (names.includes(cur)) sel.value = cur;
+    };
+    fill("selMicDevice", "Default microphone", devs.inputs);
+    fill("selOutDevice", "Default speaker", devs.outputs);
+  } catch { /* device enum unavailable */ }
+}
+async function applyAudioDevices() {
+  if (!isTauri()) return;
+  const mic = (document.getElementById("selMicDevice") as HTMLSelectElement | null)?.value || null;
+  const out = (document.getElementById("selOutDevice") as HTMLSelectElement | null)?.value || null;
+  try { await backend.setAudioDevices(mic, out); } catch { /* hot-switch failed; keep current stream */ }
+}
+document.getElementById("selMicDevice")?.addEventListener("change", () => void applyAudioDevices());
+document.getElementById("selOutDevice")?.addEventListener("change", () => void applyAudioDevices());
+void refreshAudioDevices();
 
 $("btnToggleChannel").onclick = () => {
   $("channelDrawer").classList.toggle("hidden");
@@ -1160,3 +1188,82 @@ $("btnRunSelfTest").onclick = async () => {
     box.appendChild(row);
   }
 };
+
+/* ---- Mesh relay toggle sync, audit export, PNG exports, grid bearing ---- */
+$("chkRelay").onchange = async (e) => {
+  await backend.setMeshRelay((e.target as HTMLInputElement).checked);
+};
+
+function downloadBytesLocal(bytes: Uint8Array, filename: string, mime: string) {
+  const blob = new Blob([new Uint8Array(bytes)], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+const btnExportAudit = document.createElement("button");
+btnExportAudit.className = "btn-sm";
+btnExportAudit.textContent = "Export Audit JSON";
+btnExportAudit.onclick = async () => {
+  const audit = await backend.getSecurityAudit();
+  // Sanitized: stats + sync Hz only; no keys/passphrases/plaintexts in this struct.
+  const sanitized = {
+    exportedAt: new Date().toISOString(),
+    fingerprint: audit.fingerprint,
+    callsign: audit.callsign,
+    ratchet_enabled: audit.ratchet_enabled,
+    tx_seq: audit.tx_seq,
+    has_cover_key: audit.has_cover_key,
+    const_padding: audit.const_padding,
+    stealth_cloak: audit.stealth_cloak,
+    band: audit.band,
+    profile: audit.profile,
+    keyed_sync_hz: audit.keyed_sync_hz,
+    stats: audit.stats ?? null,
+  };
+  downloadBytesLocal(new TextEncoder().encode(JSON.stringify(sanitized, null, 2)), `soniclink-audit-${Date.now()}.json`, "application/json");
+};
+const auditWrap = $("btnRefreshAudit")?.parentElement;
+if (auditWrap) auditWrap.appendChild(btnExportAudit);
+
+const btnExportRgb = document.createElement("button");
+btnExportRgb.className = "btn-sm";
+btnExportRgb.textContent = "Export RX PNG";
+btnExportRgb.onclick = () => {
+  const a = document.createElement("a");
+  a.href = ($("rxRgbCanvas") as HTMLCanvasElement).toDataURL("image/png");
+  a.download = `soniclink-sstv-rx-${Date.now()}.png`;
+  a.click();
+};
+const rgbPanel = $("btnClearRgb")?.parentElement;
+if (rgbPanel) rgbPanel.appendChild(btnExportRgb);
+
+const btnExportTxDraw = document.createElement("button");
+btnExportTxDraw.className = "btn-sm";
+btnExportTxDraw.textContent = "Export TX PNG";
+btnExportTxDraw.onclick = () => {
+  const a = document.createElement("a");
+  a.href = txDrawCanvas.toDataURL("image/png");
+  a.download = `soniclink-sketch-tx-${Date.now()}.png`;
+  a.click();
+};
+const drawPanel = $("btnClearTxDraw")?.parentElement;
+if (drawPanel) drawPanel.appendChild(btnExportTxDraw);
+
+/** Haversine distance + initial bearing from optional local fix inputs. */
+function gridBearingInfo(lat: number, lon: number): string {
+  const myLat = parseFloat(($("inpLat") as HTMLInputElement)?.value ?? "");
+  const myLon = parseFloat(($("inpLon") as HTMLInputElement)?.value ?? "");
+  if (Number.isNaN(myLat) || Number.isNaN(myLon)) return " (set own lat/lon above for distance/bearing)";
+  const R = 6371000;
+  const rad = Math.PI / 180;
+  const dLat = (lat - myLat) * rad, dLon = (lon - myLon) * rad;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(myLat * rad) * Math.cos(lat * rad) * Math.sin(dLon / 2) ** 2;
+  const dist = 2 * R * Math.asin(Math.sqrt(a));
+  const y = Math.sin(dLon) * Math.cos(lat * rad);
+  const x = Math.cos(myLat * rad) * Math.sin(lat * rad) - Math.sin(myLat * rad) * Math.cos(lat * rad) * Math.cos(dLon);
+  const brg = ((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360;
+  const compass = ["N","NE","E","SE","S","SW","W","NW"][Math.round(brg / 45) % 8];
+  return ` \u00b7 ${dist >= 1000 ? (dist/1000).toFixed(2)+" km" : Math.round(dist)+" m"} @ ${brg.toFixed(0)}\u00b0 ${compass}`;
+}

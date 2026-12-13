@@ -5,6 +5,8 @@ use crate::crypto::{
 use sha2::{Digest, Sha256};
 use crate::drawing::StrokePoint;
 use crate::fec::{deinterleave_wire_bytes, fec_decode_with_stats};
+use flate2::read::ZlibDecoder;
+use std::io::Read;
 use crate::modem::{
     dynamic_hop_table, goertzel_power, keyed_hop_table, keyed_sync_slots, AudioBand,
     ModulationProfile, DUAL_BAND_B_BASE, DUAL_REPEAT_A, DUAL_REPEAT_B, SINGLE_REPEAT,
@@ -247,9 +249,9 @@ impl FskReceiver {
 
         let mut powers = vec![0.0f32; num_slots];
         let mut max_p = 0.0f32;
-        for slot in 0..num_slots {
+        for (slot, p_slot) in powers.iter_mut().enumerate() {
             let p = goertzel_power(window, base + (slot as f32) * step, self.sample_rate);
-            powers[slot] = p;
+            *p_slot = p;
             if p > max_p {
                 max_p = p;
             }
@@ -274,10 +276,10 @@ impl FskReceiver {
                 let mut best_a = 0usize;
                 let mut best_pa = 0.0f32;
                 let mut sum_a = 0.0f32;
-                for s in 0..=DUAL_REPEAT_A {
-                    sum_a += powers[s];
-                    if powers[s] > best_pa {
-                        best_pa = powers[s];
+                for (s, &p_s) in powers.iter().enumerate().take(DUAL_REPEAT_A + 1) {
+                    sum_a += p_s;
+                    if p_s > best_pa {
+                        best_pa = p_s;
                         best_a = s;
                     }
                 }
@@ -285,10 +287,10 @@ impl FskReceiver {
                 let mut best_b = DUAL_BAND_B_BASE;
                 let mut best_pb = 0.0f32;
                 let mut sum_b = 0.0f32;
-                for s in DUAL_BAND_B_BASE..=DUAL_REPEAT_B {
-                    sum_b += powers[s];
-                    if powers[s] > best_pb {
-                        best_pb = powers[s];
+                for (s, &p_s) in powers.iter().enumerate().skip(DUAL_BAND_B_BASE).take(DUAL_REPEAT_B + 1 - DUAL_BAND_B_BASE) {
+                    sum_b += p_s;
+                    if p_s > best_pb {
+                        best_pb = p_s;
                         best_b = s;
                     }
                 }
@@ -439,17 +441,16 @@ impl FskReceiver {
                 }
                 let key = crypto.carrier_key();
 
-                let (perm_a, perm_b) = if self.hop_seed.is_none() {
-                    (
-                        keyed_hop_table(key, b"BASE-DUAL-A2"),
-                        keyed_hop_table(key, b"BASE-DUAL-B2"),
-                    )
-                } else {
+                let (perm_a, perm_b) = if let Some(hs) = self.hop_seed {
                     let byte_idx = self.wire_bytes.len();
-                    let hs = self.hop_seed.unwrap();
                     (
                         dynamic_hop_table(key, hs, byte_idx * 2),
                         dynamic_hop_table(key, hs, byte_idx * 2 + 1),
+                    )
+                } else {
+                    (
+                        keyed_hop_table(key, b"BASE-DUAL-A2"),
+                        keyed_hop_table(key, b"BASE-DUAL-B2"),
                     )
                 };
 
@@ -471,15 +472,9 @@ impl FskReceiver {
                     slot_b
                 };
 
-                let Some(hi) = perm_a.iter().position(|&m| m == target_a) else {
-                    return None;
-                };
-                let Some(rel_b) = target_b.checked_sub(DUAL_BAND_B_BASE) else {
-                    return None;
-                };
-                let Some(lo) = perm_b.iter().position(|&m| m == rel_b) else {
-                    return None;
-                };
+                let hi = perm_a.iter().position(|&m| m == target_a)?;
+                let rel_b = target_b.checked_sub(DUAL_BAND_B_BASE)?;
+                let lo = perm_b.iter().position(|&m| m == rel_b)?;
 
                 let byte = ((hi as u8) << 4) | (lo as u8);
                 if self.hop_seed.is_none() {
@@ -501,10 +496,10 @@ impl FskReceiver {
                     return None;
                 }
                 let key = crypto.carrier_key();
-                let perm = if self.hop_seed.is_none() {
-                    keyed_hop_table(key, b"BASE-SING-V2")
+                let perm = if let Some(hs) = self.hop_seed {
+                    dynamic_hop_table(key, hs, self.nibble_idx)
                 } else {
-                    dynamic_hop_table(key, self.hop_seed.unwrap(), self.nibble_idx)
+                    keyed_hop_table(key, b"BASE-SING-V2")
                 };
 
                 let target = if slot == SINGLE_REPEAT {
@@ -516,9 +511,7 @@ impl FskReceiver {
                     slot
                 };
 
-                let Some(nibble) = perm.iter().position(|&m| m == target).map(|p| p as u8) else {
-                    return None;
-                };
+                let nibble = perm.iter().position(|&m| m == target).map(|p| p as u8)?;
 
                 if self.hop_seed.is_some() {
                     self.nibble_idx += 1;
@@ -582,7 +575,7 @@ impl FskReceiver {
             }),
             PKT_DRAWING => {
                 let mut pts = Vec::new();
-                for chunk in envelope.body.chunks_exact(3) {
+                for chunk in envelope.body.as_chunks::<3>().0 {
                     pts.push(StrokePoint::unpack([chunk[0], chunk[1], chunk[2]]));
                 }
                 Ok(DecodedPacket::DrawingStrokes {
@@ -614,7 +607,20 @@ impl FskReceiver {
                 }
                 let filename =
                     String::from_utf8_lossy(&envelope.body[1..1 + name_len]).to_string();
-                let bytes = envelope.body[1 + name_len..].to_vec();
+                let rest = &envelope.body[1 + name_len..];
+                let bytes: Vec<u8> = if rest.len() >= 5 {
+                    let orig_len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                    let is_zlib = rest[4] & 1 == 1;
+                    let raw = &rest[5..];
+                    if orig_len > 4096 { return Err("FileDrop exceeds 4 KiB cap".into()); }
+                    if is_zlib {
+                        let mut dec = ZlibDecoder::new(raw);
+                        let mut out = Vec::with_capacity(orig_len);
+                        dec.read_to_end(&mut out).map_err(|_| "Corrupt compressed file payload".to_string())?;
+                        if out.len() != orig_len { return Err("Decompressed file size mismatch".into()); }
+                        out
+                    } else { raw.to_vec() }
+                } else { rest.to_vec() };
                 let digest = Sha256::digest(&bytes);
                 let sha256_short = hex::encode(&digest[..6]).to_uppercase();
                 Ok(DecodedPacket::FileDrop {
@@ -682,6 +688,7 @@ pub struct RgbSstvReceiver {
     in_frame_sync: bool,
     in_line_sync: bool,
     just_reset_frame: bool,
+    px_phase: usize,
     noise_seed: u32,
 }
 
@@ -699,6 +706,7 @@ impl RgbSstvReceiver {
             in_frame_sync: false,
             in_line_sync: false,
             just_reset_frame: false,
+            px_phase: 0,
             noise_seed: 0xA5A5_1337,
         }
     }
@@ -707,12 +715,17 @@ impl RgbSstvReceiver {
         self.plan = RgbScramblePlan::generate(key, frame_nonce);
         self.tx_row = 0;
         self.sub_col = 0;
+        self.px_phase = 0;
+        self.buf.clear();
+        self.in_frame_sync = false; self.in_line_sync = false; self.just_reset_frame = false;
     }
+    pub fn reset_alignment(&mut self) { self.px_phase = 0; self.buf.clear(); self.in_frame_sync = false; self.in_line_sync = false; self.just_reset_frame = false; self.tx_row = 0; self.sub_col = 0; }
 
     pub fn clear_canvas(&mut self) {
         self.canvas_rgb.fill(0);
         self.tx_row = 0;
         self.sub_col = 0;
+        self.reset_alignment();
     }
 
     pub fn current_row(&self) -> usize {
@@ -722,8 +735,15 @@ impl RgbSstvReceiver {
     pub fn push_samples(&mut self, samples: &[f32]) -> bool {
         self.buf.extend_from_slice(samples);
         let mut updated = false;
-
-        while self.buf.len() >= self.px_samples {
+        loop {
+            if self.px_phase > 0 {
+                if self.buf.is_empty() { break; }
+                let n = self.px_phase.min(self.buf.len());
+                self.buf.drain(..n); self.px_phase -= n; updated = true;
+                if self.px_phase > 0 { break; }
+                continue;
+            }
+            if self.buf.len() < self.px_samples { break; }
             let chunk: Vec<f32> = self.buf.drain(..self.px_samples).collect();
             self.process_pixel_slot(&chunk);
             updated = true;
@@ -746,10 +766,10 @@ impl RgbSstvReceiver {
         let mut best_i = 0usize;
         let mut best_p = 0.0f32;
 
-        for i in 0..29 {
+        for (i, p_slot) in powers.iter_mut().enumerate() {
             let freq = FREQ_BLACK + (i as f32) * 50.0;
             let p = goertzel_power(chunk, freq, self.sample_rate);
-            powers[i] = p;
+            *p_slot = p;
             if p > best_p {
                 best_p = p;
                 best_i = i;
@@ -762,6 +782,8 @@ impl RgbSstvReceiver {
                 self.tx_row = 0;
                 self.sub_col = 0;
                 self.just_reset_frame = true;
+                // frame sync duration is an exact multiple of pixel slots (TX side)
+                self.px_phase = 0;
             }
             return;
         } else {
@@ -769,9 +791,13 @@ impl RgbSstvReceiver {
         }
 
         if p_line > 1e-6 && p_line > best_p * 2.5 {
-            if !self.in_line_sync {
+            // line-sync rising edge only matters when we are not still inside the
+            // frame-sync pulse (750 Hz and 1000 Hz leak into each other's Goertzel bins)
+            let frame_leak = p_frame > best_p * 1.4;
+            if !self.in_line_sync && !frame_leak {
                 self.in_line_sync = true;
                 self.sub_col = 0;
+                self.px_phase = 0;
                 if self.just_reset_frame {
                     self.just_reset_frame = false;
                 } else {

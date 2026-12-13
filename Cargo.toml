@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/soniclink-core",
+  "crates/soniclink-cli",
   "crates/soniclink-wasm",
   "src-tauri",
 ]

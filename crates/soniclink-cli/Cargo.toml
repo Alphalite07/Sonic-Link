@@ -1,0 +1,14 @@
+[package]
+name = "soniclink-cli"
+version = "0.2.0"
+edition = "2021"
+description = "Scriptable SonicLink acoustic COMSEC CLI"
+license = "MIT"
+
+[[bin]]
+name = "soniclink"
+path = "src/main.rs"
+
+[dependencies]
+soniclink-core = { path = "../soniclink-core" }
+hex = "0.4"

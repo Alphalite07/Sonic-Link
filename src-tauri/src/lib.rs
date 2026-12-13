@@ -4,6 +4,7 @@ use audio_io::{AudioCommand, AudioEngineHandle};
 use soniclink_core::drawing::StrokePoint;
 use soniclink_core::engine::{SecurityAudit, SelfTestReport, SonicEngine, SonicEvent};
 use std::sync::{Arc, Mutex};
+use serde::Serialize;
 use tauri::{Manager, State};
 
 struct AppState {
@@ -82,6 +83,44 @@ fn set_const_padding(enabled: bool, state: State<AppState>) {
 #[tauri::command]
 fn resync_ratchet(state: State<AppState>) {
     state.engine.lock().unwrap().resync_ratchet();
+}
+
+
+#[tauri::command]
+fn export_psk_bech32(state: State<AppState>) -> String {
+    state.engine.lock().unwrap().export_psk_bech32()
+}
+
+#[tauri::command]
+fn set_mesh_relay(enabled: bool, state: State<AppState>) {
+    state.engine.lock().unwrap().set_mesh_relay(enabled);
+}
+
+/// Plays a blind relay rebroadcast through the native audio engine.
+/// Returns false when the frame was already relayed / seen (loop prevention).
+#[tauri::command]
+fn encode_relay_text(
+    text: String,
+    ttl_secs: u16,
+    duress: bool,
+    flash: bool,
+    already_relayed: bool,
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<bool, String> {
+    let sr = state.audio.sample_rate;
+    let pcm = {
+        let mut eng = state.engine.lock().unwrap();
+        eng.encode_relay_text(&text, ttl_secs, duress, flash, already_relayed, sr)?
+    };
+    match pcm {
+        Some(pcm) => {
+            let _ = app;
+            state.audio.enqueue_tx(pcm);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 #[tauri::command]
@@ -326,6 +365,23 @@ fn open_mission_log(sealed: Vec<u8>, state: State<AppState>) -> Result<String, S
     state.engine.lock().unwrap().open_mission_log(&sealed)
 }
 
+
+#[derive(Serialize)]
+struct DeviceLists { inputs: Vec<String>, outputs: Vec<String> }
+
+#[tauri::command]
+fn list_audio_devices() -> DeviceLists {
+    let host = cpal::default_host();
+    let (inputs, outputs) = audio_io::list_audio_devices(&host);
+    DeviceLists { inputs, outputs }
+}
+
+#[tauri::command]
+fn set_audio_devices(input: Option<String>, output: Option<String>, state: State<AppState>) -> Result<(), String> {
+    let norm = |s: Option<String>| s.filter(|x| !x.trim().is_empty() && !x.eq_ignore_ascii_case("default"));
+    state.audio.send(AudioCommand::SetDevices { input: norm(input), output: norm(output) })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -352,6 +408,9 @@ pub fn run() {
             set_ratchet_enabled,
             set_const_padding,
             resync_ratchet,
+            export_psk_bech32,
+            set_mesh_relay,
+            encode_relay_text,
             panic_zeroize,
             set_rx_mode,
             set_loopback,
@@ -373,6 +432,8 @@ pub fn run() {
             rgb_row_progress,
             run_self_diagnostics,
             run_calibration_probe,
+            list_audio_devices,
+            set_audio_devices,
             seal_mission_log,
             open_mission_log,
         ])

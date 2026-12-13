@@ -3465,12 +3465,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "soniclink-cli"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "soniclink-core",
+]
+
+[[package]]
 name = "soniclink-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
  "chacha20",
  "chacha20poly1305",
+ "flate2",
  "getrandom 0.2.17",
  "hex",
  "hkdf",

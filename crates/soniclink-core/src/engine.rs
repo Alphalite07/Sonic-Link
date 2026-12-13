@@ -1,7 +1,7 @@
 use crate::crypto::{
-    decrypt_packet, encrypt_packet, pairing_bootstrap_key, KeyExchangeSession, MasterKey,
-    SessionCrypto, TacticalEnvelope, FLAG_DURESS, FLAG_FLASH, PKT_ACK, PKT_BEACON, PKT_DRAWING,
-    PKT_FILE, PKT_GRID, PKT_RGB_NONCE, PKT_TEXT, PKT_X25519_PUB,
+    bech32_encode_psk, decrypt_packet, encrypt_packet, pairing_bootstrap_key, parse_psk_input,
+    KeyExchangeSession, MasterKey, SessionCrypto, TacticalEnvelope, FLAG_DURESS, FLAG_FLASH, FLAG_RELAYED,
+    PKT_ACK, PKT_BEACON, PKT_DRAWING, PKT_FILE, PKT_GRID, PKT_RGB_NONCE, PKT_TEXT, PKT_X25519_PUB,
 };
 use crate::drawing::StrokePoint;
 use crate::fec::{fec_encode, interleave_wire_bytes};
@@ -12,7 +12,10 @@ use crate::rx::{DecodedPacket, FskReceiver, RgbSstvReceiver, RxTelemetry};
 use crate::sstv_rgb::{modulate_encrypted_rgb_sstv, RGB_HEIGHT, RGB_WIDTH};
 use crate::wav::{decode_wav, embed_ultrasonic_in_wav_carrier, encode_wav_pcm16};
 use rand::{rngs::OsRng, RngCore};
+use flate2::{write::ZlibEncoder, Compression};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::Write;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "data")]
@@ -94,6 +97,16 @@ pub struct CalibrationReport {
     pub recommended_band: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SessionStats {
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub fec_corrected_bytes: u64,
+    pub replay_rejections: u64,
+    pub snr_history: Vec<f32>,
+    pub last_snr_db: f32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SecurityAudit {
     pub fingerprint: String,
@@ -106,6 +119,7 @@ pub struct SecurityAudit {
     pub band: AudioBand,
     pub profile: ModulationProfile,
     pub keyed_sync_hz: [f32; 4],
+    pub stats: SessionStats,
 }
 
 /// Unified AEGIS Acoustic COMSEC Engine shared identically by Tauri Native and WASM PWA.
@@ -121,6 +135,10 @@ pub struct SonicEngine {
     analog_mode: bool,
     fsk_rx: FskReceiver,
     rgb_rx: RgbSstvReceiver,
+    stats: SessionStats,
+    mesh_relay_enabled: bool,
+    mesh_seen: std::collections::VecDeque<[u8; 32]>,
+    mesh_relayed: std::collections::VecDeque<[u8; 32]>,
 }
 
 impl SonicEngine {
@@ -145,6 +163,10 @@ impl SonicEngine {
             analog_mode: false,
             fsk_rx,
             rgb_rx,
+            stats: SessionStats::default(),
+            mesh_relay_enabled: false,
+            mesh_seen: std::collections::VecDeque::new(),
+            mesh_relayed: std::collections::VecDeque::new(),
         }
     }
 
@@ -186,10 +208,7 @@ impl SonicEngine {
     }
 
     pub fn import_psk(&mut self, hex_key: &str) -> Result<String, String> {
-        let bytes = hex::decode(hex_key.trim()).map_err(|_| "Invalid hex key".to_string())?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "Key must be 64 hex chars (256-bit)".to_string())?;
+        let arr = parse_psk_input(hex_key).ok_or_else(|| "Key must be 64 hex chars, 44-char base64, or bech32 soniclink1... (256-bit)".to_string())?;
         let k = MasterKey::from_raw(arr);
         let fp = k.safety_fingerprint();
         self.crypto.set_mission_key(k.clone());
@@ -267,7 +286,46 @@ impl SonicEngine {
         self.fsk_rx.reset_sync();
     }
 
+    pub fn set_mesh_relay(&mut self, enabled: bool) { self.mesh_relay_enabled = enabled; }
+    pub fn mesh_relay_enabled(&self) -> bool { self.mesh_relay_enabled }
+    /// Content fingerprint seen-cache shared by relay TX and RX dedup (cap 256).
+    pub fn record_content_seen(&mut self, text: &str) -> bool {
+        let digest = Sha256::digest(text.as_bytes()); let mut fp = [0u8; 32]; fp.copy_from_slice(&digest);
+        if self.mesh_seen.iter().any(|h| h == &fp) { return false; }
+        self.mesh_seen.push_back(fp);
+        if self.mesh_seen.len() > 256 { let _ = self.mesh_seen.pop_front(); }
+        true
+    }
+    pub fn content_seen(&self, text: &str) -> bool {
+        let digest = Sha256::digest(text.as_bytes());
+        self.mesh_seen.iter().any(|h| h == digest.as_slice())
+    }
+
+    pub fn export_psk_bech32(&self) -> String { bech32_encode_psk(self.crypto.mission_key().as_bytes()) }
+
+    /// Re-encodes a received text once as a relay hop (FLAG_RELAYED). Returns None if already relayed/seen.
+    pub fn encode_relay_text(&mut self, text: &str, ttl_secs: u16, duress: bool, flash: bool, already_relayed: bool, sample_rate: u32) -> Result<Option<Vec<f32>>, String> {
+        if already_relayed || !self.mesh_relay_enabled { return Ok(None); }
+        let digest = Sha256::digest(text.as_bytes()); let mut fp = [0u8; 32]; fp.copy_from_slice(&digest);
+        // RX already recorded this content in mesh_seen; relaying once is allowed.
+        // A second relay of the same content is blocked by mesh_relayed (single hop).
+        if self.mesh_relayed.iter().any(|h| h == &fp) { return Ok(None); }
+        self.mesh_relayed.push_back(fp);
+        if self.mesh_relayed.len() > 256 { let _ = self.mesh_relayed.pop_front(); }
+        if !self.mesh_seen.iter().any(|h| h == &fp) { self.mesh_seen.push_back(fp); }
+        let mut env = TacticalEnvelope::new(PKT_TEXT, &self.callsign, text.as_bytes().to_vec());
+        env.ttl_secs = ttl_secs;
+        env.flags = FLAG_RELAYED | if duress { FLAG_DURESS } else { 0 } | if flash { FLAG_FLASH } else { 0 };
+        let encrypted = self.crypto.seal_envelope(&env, self.const_padding).map_err(|e| e.to_string())?;
+        let (pcm, _) = self.modulate_encrypted_bytes(&encrypted, sample_rate)?;
+        Ok(Some(pcm))
+    }
+
     pub fn panic_zeroize(&mut self) -> String {
+        self.stats = SessionStats::default();
+        self.mesh_seen.clear();
+        self.mesh_relayed.clear();
+        self.mesh_relay_enabled = false;
         self.kx = None;
         self.crypto.panic_zeroize();
         self.rgb_rx = RgbSstvReceiver::new(self.sample_rate, self.crypto.mission_key());
@@ -320,11 +378,12 @@ impl SonicEngine {
                 base + sync.end_a as f32 * step,
                 base + sync.end_b as f32 * step,
             ],
+            stats: self.stats.clone(),
         }
     }
 
     fn modulate_encrypted_bytes(
-        &self,
+        &mut self,
         encrypted_bytes: &[u8],
         sample_rate: u32,
     ) -> Result<(Vec<f32>, usize), String> {
@@ -336,6 +395,7 @@ impl SonicEngine {
         let wire = interleave_wire_bytes(&fec, carrier, hop_seed);
         let wire_len = wire.len();
         let pcm = modulate_fsk_v2(&wire, carrier, hop_seed, self.tx_cfg, sample_rate);
+        self.stats.frames_tx += 1;
         Ok((pcm, wire_len))
     }
 
@@ -479,10 +539,17 @@ impl SonicEngine {
         let clean_name: String = filename.chars().take(64).collect();
         let name_bytes = clean_name.as_bytes();
         let name_len = name_bytes.len().min(255) as u8;
-        let mut body = Vec::with_capacity(1 + name_len as usize + bytes.len());
+        let (payload, compressed_flag): (Vec<u8>, u8) = {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            let _ = enc.write_all(bytes);
+            match enc.finish() { Ok(c) if c.len() < bytes.len() => (c, 1), _ => (bytes.to_vec(), 0) }
+        };
+        let mut body = Vec::with_capacity(1 + name_len as usize + 5 + payload.len());
         body.push(name_len);
         body.extend_from_slice(&name_bytes[..name_len as usize]);
-        body.extend_from_slice(bytes);
+        body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        body.push(compressed_flag);
+        body.extend_from_slice(&payload);
 
         let mut env = TacticalEnvelope::new(PKT_FILE, &self.callsign, body);
         env.ttl_secs = ttl_secs;
@@ -494,6 +561,7 @@ impl SonicEngine {
     }
 
     /// Encodes an encrypted GPS / Tactical Grid Pin.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_grid_pin(
         &mut self,
         lat: f64,
@@ -606,9 +674,48 @@ impl SonicEngine {
             let pair_pkts = self.pair_rx.push_samples(samples, &mut self.pair_crypto);
             packets.extend(pair_pkts);
         }
-        let events = self.map_decoded_packets(packets);
+        // Arm SSTV plan BEFORE feeding analog samples when this chunk carried an RGB nonce
+        let mut early_nonce: Option<[u8; 12]> = None;
+        for pkt in &packets {
+            if let Ok(DecodedPacket::RgbFrameNonce { nonce, .. }) = pkt { early_nonce = Some(*nonce); }
+        }
         if self.analog_mode {
-            self.rgb_rx.push_samples(samples);
+            if let Some(nonce) = early_nonce {
+                self.rgb_rx.arm_with_nonce(self.crypto.mission_key(), &nonce);
+                // TX layout: [digital nonce frame][120ms silence][SSTV]. Feed only post-gap
+                // samples so digital FHSS tones never pollute the analog canvas.
+                let gap = (0.050 * self.sample_rate as f32) as usize;
+                let mut quiet = 0usize; let mut img_start: Option<usize> = None;
+                for (i, &s) in samples.iter().enumerate() {
+                    if s.abs() < 0.01 { quiet += 1; } else {
+                        if quiet >= gap { img_start = Some(i); break; }
+                        quiet = 0;
+                    }
+                }
+                match img_start {
+                    Some(start) => { self.rgb_rx.push_samples(&samples[start..]); }
+                    None => { /* image not in this chunk yet; streaming chunks will follow */ }
+                }
+            } else {
+                self.rgb_rx.push_samples(samples);
+            }
+        }
+        let events = self.map_decoded_packets(packets);
+        for ev in &events {
+            match ev {
+                SonicEvent::Error(m) if m.contains("Replay") => self.stats.replay_rejections += 1,
+                SonicEvent::Error(_) => {}
+                _ => {
+                    self.stats.frames_rx += 1;
+                    let tel = self.fsk_rx.telemetry();
+                    self.stats.last_snr_db = tel.snr_db;
+                    if tel.snr_db != 0.0 { self.stats.snr_history.push(tel.snr_db); if self.stats.snr_history.len() > 256 { self.stats.snr_history.remove(0); } }
+                    match ev {
+                        SonicEvent::Text { fec_repaired, .. } | SonicEvent::FileDrop { fec_repaired, .. } => self.stats.fec_corrected_bytes += *fec_repaired as u64,
+                        _ => {}
+                    }
+                }
+            }
         }
         events
     }
@@ -627,7 +734,16 @@ impl SonicEngine {
                     forward_secret,
                     fec_repaired,
                     snr_db,
-                }) => events.push(SonicEvent::Text {
+                }) => {
+                    if !is_cover_layer {
+                        let digest = Sha256::digest(text.as_bytes());
+                        let mut fp = [0u8; 32];
+                        fp.copy_from_slice(&digest);
+                        if self.mesh_seen.iter().any(|h| h == &fp) { return events; }
+                        self.mesh_seen.push_back(fp);
+                        if self.mesh_seen.len() > 256 { let _ = self.mesh_seen.pop_front(); }
+                    }
+                    events.push(SonicEvent::Text {
                     text,
                     callsign,
                     seq,
@@ -637,7 +753,8 @@ impl SonicEngine {
                     forward_secret,
                     fec_repaired,
                     snr_db,
-                }),
+                })
+                },
                 Ok(DecodedPacket::DrawingStrokes {
                     strokes,
                     callsign,
@@ -884,6 +1001,118 @@ impl SonicEngine {
             }
         };
         items.push(t5);
+
+
+        // 6. AEAD + ratchet forward secrecy + skip-ahead + anti-replay (crypto level)
+        let t6 = {
+            use crate::crypto::{SessionCrypto, TacticalEnvelope, PKT_TEXT};
+            let k = MasterKey::generate_random();
+            let mut txc = SessionCrypto::new(k.clone());
+            let mut rxc = SessionCrypto::new(k);
+            let mk = |s: &str| TacticalEnvelope::new(PKT_TEXT, "DIAG-01", s.as_bytes().to_vec());
+            let p1 = txc.seal_envelope(&mk("lost-one"), false).unwrap();
+            let p2 = txc.seal_envelope(&mk("lost-two"), false).unwrap();
+            let p3 = txc.seal_envelope(&mk("arrived-three"), false).unwrap();
+            let _ = p1;
+            let ok3 = rxc.open_envelope(&p3).is_ok();
+            let replay = rxc.open_envelope(&p3).is_err();
+            // skipped key for seq2 must still open out-of-order, then be consumed
+            let ok2_late = rxc.open_envelope(&p2).is_ok();
+            let replay2 = rxc.open_envelope(&p2).is_err();
+            let passed = ok3 && replay && ok2_late && replay2;
+            DiagnosticItem { name: "AEAD Ratchet Skip-Ahead + Anti-Replay".into(), passed, detail: format!("skip ok={ok3}, replay blocked={replay}, late skipped ok={ok2_late}") }
+        };
+        items.push(t6);
+
+        // 7. RS-FEC burst repair (16 bytes/block)
+        let t7 = {
+            use crate::fec::{fec_decode, fec_encode};
+            let payload: Vec<u8> = (0..200u32).map(|i| (i * 37 % 251) as u8).collect();
+            let mut fec = fec_encode(&payload).unwrap();
+            for idx in (0..fec.len()).step_by(15).take(16) { fec[idx] ^= 0xA5; }
+            let passed = fec_decode(&fec).map(|d| d == payload).unwrap_or(false);
+            DiagnosticItem { name: "RS(255,223) Burst Repair (16B)".into(), passed, detail: "injected 16 corrupted bytes".into() }
+        };
+        items.push(t7);
+
+        // 8. Robust + Turbo ultrasonic & audible loopback with AWGN
+        let t8 = {
+            let mut all = true; let mut detail = String::new();
+            for (ultra, turbo) in [(false, true), (false, false), (true, true), (true, false)] {
+                let mut tx = SonicEngine::new(48_000); let mut rx = SonicEngine::new(48_000);
+                let k = MasterKey::generate_random();
+                tx.crypto.set_mission_key(k.clone()); rx.crypto.set_mission_key(k);
+                tx.set_band(ultra); rx.set_band(ultra); tx.set_profile(turbo); rx.set_profile(turbo);
+                let msg = "CHANNEL-CHECK";
+                let step = match tx.encode_text_tactical(msg, 0, false, false, None, 48_000) {
+                    Ok((pcm, _)) => {
+                        let mut seed: u32 = 0x1234_5678;
+                        let mut air = vec![0.0f32; 2400];
+                        for s in pcm { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; let n = (seed as f32 / u32::MAX as f32 - 0.5) * 0.012; air.push((s * 0.4 + n).clamp(-1.0, 1.0)); }
+                        air.extend(vec![0.0f32; 2400]);
+                        let ev = rx.push_mic_samples(&air);
+                        matches!(ev.first(), Some(SonicEvent::Text { text, .. }) if text == msg)
+                    }
+                    Err(_) => false,
+                };
+                if !step { all = false; }
+                detail.push_str(&format!("{}{}={} ", if ultra {"U"} else {"A"}, if turbo {"T"} else {"R"}, if step {"OK"} else {"FAIL"}));
+            }
+            DiagnosticItem { name: "FHSS Loopback Aud/Ult x Turbo/Robust + AWGN".into(), passed: all, detail }
+        };
+        items.push(t8);
+
+        // 9. SSTV scrambled round-trip (modulate -> receiver canvas)
+        let t9 = {
+            use crate::sstv_rgb::{RGB_HEIGHT as H, RGB_WIDTH as Wd};
+            let k = MasterKey::generate_random();
+            let rgb: Vec<u8> = (0..Wd*H*3).map(|i| ((i * 13) % 256) as u8).collect();
+            let mut tx = SonicEngine::new(48_000); tx.crypto.set_mission_key(k.clone());
+            let mut rx = SonicEngine::new(48_000); rx.crypto.set_mission_key(k.clone()); rx.set_analog_mode(true);
+            let res = tx.encode_rgb_image(&rgb, 48_000).map(|pcm| {
+                let ev = rx.push_mic_samples(&pcm);
+                let _ = ev;
+                rx.get_rgb_frame()
+            });
+            let mut detail_mean = 999.0f64;
+            let passed = match res { Ok(frame) => {
+                let mut diff = 0usize; let mut tot = 0usize;
+                for (&a, &b) in frame.iter().zip(rgb.iter()) { let d = (a as i32 - b as i32).abs(); diff += d as usize; tot += 1; }
+                let mean = diff as f64 / tot.max(1) as f64;
+                detail_mean = mean;
+                mean < 25.0
+            }, Err(_) => false };
+            DiagnosticItem { name: "Scrambled 48x48 RGB SSTV Round-Trip".into(), passed, detail: format!("mean abs err {detail_mean:.1} (threshold 25)") }
+        };
+        items.push(t9);
+
+        // 10. Sealed log tamper rejection + RAM wipe verification
+        let t10 = {
+            let mut eng = SonicEngine::new(48_000);
+            let k = MasterKey::generate_random(); eng.crypto.set_mission_key(k);
+            let sealed = eng.seal_mission_log("{\"events\":[\"x\"]}").unwrap();
+            let ok = eng.open_mission_log(&sealed).is_ok();
+            let mut tampered = sealed.clone(); if tampered.len() > 8 { tampered[8] ^= 0xFF; }
+            let tamper_rejected = eng.open_mission_log(&tampered).is_err();
+            eng.panic_zeroize();
+            let wipe_ok = eng.open_mission_log(&sealed).is_err();
+            DiagnosticItem { name: "Sealed .soniclog Tamper + RAM Wipe".into(), passed: ok && tamper_rejected && wipe_ok, detail: format!("open={ok} tamper_rejected={tamper_rejected} wipe={wipe_ok}") }
+        };
+        items.push(t10);
+
+        // 11. LPI pink cloak loopback
+        let t11 = {
+            let mut tx = SonicEngine::new(48_000); let mut rx = SonicEngine::new(48_000);
+            let k = MasterKey::generate_random(); tx.crypto.set_mission_key(k.clone()); rx.crypto.set_mission_key(k);
+            tx.set_stealth_cloak(true);
+            let msg = "CLOAKED-BURST";
+            let passed = match tx.encode_text_tactical(msg, 0, false, false, None, 48_000) {
+                Ok((pcm, _)) => { let mut air = vec![0.0f32; 2400]; air.extend(pcm); air.extend(vec![0.0f32; 2400]); matches!(rx.push_mic_samples(&air).first(), Some(SonicEvent::Text { text, .. }) if text == msg) }
+                Err(_) => false,
+            };
+            DiagnosticItem { name: "LPI Pink-Noise Cloak Loopback".into(), passed, detail: "band-notched 1/f noise mixed".into() }
+        };
+        items.push(t11);
 
         let all_passed = items.iter().all(|i| i.passed);
         SelfTestReport {

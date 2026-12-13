@@ -76,6 +76,13 @@ impl WasmSonicEngine {
         self.inner.resync_ratchet();
     }
 
+    pub fn export_psk_bech32(&self) -> String { self.inner.export_psk_bech32() }
+    pub fn set_mesh_relay(&mut self, enabled: bool) { self.inner.set_mesh_relay(enabled); }
+    pub fn encode_relay_text(&mut self, text: &str, ttl_secs: u16, duress: bool, flash: bool, already_relayed: bool, sample_rate: u32) -> Result<Vec<f32>, JsValue> {
+        match self.inner.encode_relay_text(text, ttl_secs, duress, flash, already_relayed, sample_rate).map_err(|e| JsValue::from_str(&e))? {
+            Some(pcm) => Ok(pcm), None => Ok(Vec::new())
+        }
+    }
     pub fn panic_zeroize(&mut self) -> String {
         self.inner.panic_zeroize()
     }
@@ -221,6 +228,7 @@ impl WasmSonicEngine {
         Ok(pcm)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_grid_pin(
         &mut self,
         lat: f64,

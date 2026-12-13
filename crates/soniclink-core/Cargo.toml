@@ -17,3 +17,4 @@ sha2 = "0.10"
 thiserror = "2.0"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
+flate2 = "1.0"

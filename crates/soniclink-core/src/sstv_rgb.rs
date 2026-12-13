@@ -54,8 +54,11 @@ pub fn modulate_encrypted_rgb_sstv(
     let plan = RgbScramblePlan::generate(key, frame_nonce);
 
     let px_samples = (0.006 * sample_rate as f32) as usize;     // 6ms per color sub-pixel
-    let line_sync_s = (0.025 * sample_rate as f32) as usize;    // 25ms line sync
-    let frame_sync_s = (0.160 * sample_rate as f32) as usize;   // 160ms frame sync
+    let px_total = px_samples * 4 * 6; // request multiple of 4px so remainder accounting stays trivial below
+    let _ = px_total;
+    let line_sync_s = (0.024 * sample_rate as f32) as usize;    // 24ms line sync = exactly 4 pixel slots (alignment-safe)
+    let _ = line_sync_s;
+    let frame_sync_s = (0.156 * sample_rate as f32) as usize;   // 156ms = 26 pixel slots (alignment-safe)
 
     let mut pcm = Vec::new();
     let mut phase: f32 = 0.0;

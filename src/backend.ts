@@ -15,6 +15,15 @@ export type RxTelemetry = {
   band_step_hz: number;
 };
 
+export type SessionStats = {
+  frames_tx: number;
+  frames_rx: number;
+  fec_corrected_bytes: number;
+  replay_rejections: number;
+  last_snr_db: number;
+  snr_history: number[];
+};
+
 export type SecurityAudit = {
   fingerprint: string;
   callsign: string;
@@ -26,6 +35,7 @@ export type SecurityAudit = {
   band: "Audible" | "Ultrasonic";
   profile: "TurboDualBand" | "RobustSingleBand";
   keyed_sync_hz: [number, number, number, number];
+  stats?: SessionStats;
 };
 
 export type DiagnosticItem = {
@@ -112,6 +122,7 @@ export type SonicEvent =
 
 export const FLAG_DURESS = 0x01;
 export const FLAG_FLASH = 0x02;
+export const FLAG_RELAYED = 0x10;
 
 export interface SonicCallbacks {
   onMicStatus: (s: string) => void;
@@ -263,6 +274,48 @@ export class SonicBackend {
     return this.wasm.set_cover_passphrase(passphrase, salt);
   }
 
+  async exportPskBech32(): Promise<string> {
+    if (isTauri()) return this.tauriInvoke("export_psk_bech32");
+    return this.wasm.export_psk_bech32();
+  }
+
+  async setMeshRelay(enabled: boolean): Promise<void> {
+    if (isTauri()) {
+      await this.tauriInvoke("set_mesh_relay", { enabled });
+      return;
+    }
+    this.wasm.set_mesh_relay(enabled);
+  }
+
+  /// Core-side blind rebroadcast (FLAG_RELAYED, seen-cache, no plaintext rewrite).
+  /// Returns true when a relay PCM burst was actually transmitted.
+  async relayTextOnce(
+    text: string,
+    opts: { ttlSecs: number; duress: boolean; flash: boolean; alreadyRelayed: boolean }
+  ): Promise<boolean> {
+    if (isTauri()) {
+      const played = await this.tauriInvoke<boolean>("encode_relay_text", {
+        text,
+        ttlSecs: opts.ttlSecs,
+        duress: opts.duress,
+        flash: opts.flash,
+        alreadyRelayed: opts.alreadyRelayed,
+      });
+      return played;
+    }
+    const pcm: Float32Array = this.wasm.encode_relay_text(
+      text,
+      opts.ttlSecs,
+      opts.duress,
+      opts.flash,
+      opts.alreadyRelayed,
+      this.audioCtx!.sampleRate
+    );
+    if (!pcm || pcm.length === 0) return false;
+    this.playWebPcm(pcm);
+    return true;
+  }
+
   async generatePsk(): Promise<string> {
     if (isTauri()) return this.tauriInvoke("generate_psk");
     return this.wasm.generate_psk();
@@ -371,6 +424,15 @@ export class SonicBackend {
       return this.tauriInvoke("open_mission_log", { sealed: Array.from(sealed) });
     }
     return this.wasm.open_mission_log(sealed);
+  }
+
+  async listAudioDevices(): Promise<{ inputs: string[]; outputs: string[] }> {
+    if (isTauri()) return this.tauriInvoke("list_audio_devices");
+    return { inputs: [], outputs: [] };
+  }
+
+  async setAudioDevices(input: string | null, output: string | null): Promise<void> {
+    if (isTauri()) await this.tauriInvoke("set_audio_devices", { input, output });
   }
 
   async runCalibrationProbe(): Promise<void> {

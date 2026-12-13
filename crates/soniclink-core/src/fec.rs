@@ -33,7 +33,7 @@ pub fn fec_decode(received_bytes: &[u8]) -> Result<Vec<u8>, FecError> {
 
 /// Repairs acoustic bit/byte errors and returns `(decoded_payload, repaired_wire_bytes)`.
 pub fn fec_decode_with_stats(received_bytes: &[u8]) -> Result<(Vec<u8>, usize), FecError> {
-    if received_bytes.is_empty() || received_bytes.len() % 255 != 0 {
+    if received_bytes.is_empty() || !received_bytes.len().is_multiple_of(255) {
         return Err(FecError::Uncorrectable(format!(
             "Invalid RS block alignment ({} bytes)",
             received_bytes.len()

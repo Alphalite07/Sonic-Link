@@ -39,6 +39,7 @@ pub const FLAG_DURESS: u8 = 0x01;
 pub const FLAG_FLASH: u8 = 0x02;
 pub const FLAG_BURN_ON_CLEAR: u8 = 0x04;
 pub const FLAG_PADDED: u8 = 0x08;
+pub const FLAG_RELAYED: u8 = 0x10;
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum CryptoError {
@@ -182,6 +183,142 @@ impl CryptoScrambler {
     }
 }
 
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut table = [255u8; 256];
+    for (i, &c) in ALPHABET.iter().enumerate() {
+        table[c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for chunk in cleaned.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 2 || (pad == 1 && chunk[3] != b'=') || (pad == 2 && (chunk[2] != b'=' || chunk[3] != b'=')) {
+            return None;
+        }
+        let mut vals = [0u8; 4];
+        for i in 0..4 - pad {
+            let v = table[chunk[i] as usize];
+            if v == 255 {
+                return None;
+            }
+            vals[i] = v;
+        }
+        let n = ((vals[0] as u32) << 18) | ((vals[1] as u32) << 12) | ((vals[2] as u32) << 6) | vals[3] as u32;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Parse a 256-bit PSK from 64-char hex, padded base64 (44 chars), or bech32-like
+/// `soniclink1...` where data is the 32 raw bytes as 8-bit bech32 groups. Returns None if invalid.
+pub fn parse_psk_input(input: &str) -> Option<[u8; 32]> {
+    let s = input.trim();
+    if let Ok(bytes) = hex::decode(s) {
+        if let Ok(arr) = <[u8; 32]>::try_from(&bytes[..]) {
+            return Some(arr);
+        }
+    }
+    if let Some(bytes) = base64_decode(s) {
+        if let Ok(arr) = <[u8; 32]>::try_from(&bytes[..]) {
+            return Some(arr);
+        }
+    }
+    // bech32 (BIP-173, no checksum variant used here is verified below)
+    if let Some(hrp_end) = s.find('1') {
+        if hrp_end > 0 && s.len() > hrp_end + 1 {
+            const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+            let data_part = &s[hrp_end + 1..];
+            let mut vals: Vec<u8> = Vec::new();
+            let mut ok = true;
+            for c in data_part.bytes() {
+                match CHARSET.iter().position(|&x| x == c.to_ascii_lowercase()) {
+                    Some(p) => vals.push(p as u8),
+                    None => { ok = false; break; }
+                }
+            }
+            if ok && vals.len() >= 6 {
+                // verify bech32 checksum (polymod == 1, BIP-173)
+                let hrp = &s[..hrp_end];
+                let mut polymod: u32 = 1;
+                let chk = |v: u32, polymod: &mut u32| {
+                    let b = *polymod >> 25;
+                    *polymod = (*polymod & 0x1ffffff) << 5 ^ v;
+                    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+                    for (i, g) in GEN.iter().enumerate() {
+                        if (b >> i) & 1 == 1 { *polymod ^= g; }
+                    }
+                };
+                for c in hrp.bytes() { chk((c >> 5) as u32, &mut polymod); }
+                chk(0, &mut polymod);
+                for c in hrp.bytes() { chk((c & 31) as u32, &mut polymod); }
+                for &v in &vals { chk(v as u32, &mut polymod); }
+                if polymod == 1 {
+                    let payload = &vals[..vals.len() - 6];
+                    // convert 5-bit groups to 8-bit bytes
+                    let mut acc: u32 = 0; let mut bits: u32 = 0; let mut out: Vec<u8> = Vec::new();
+                    for &v in payload {
+                        acc = (acc << 5) | v as u32; bits += 5;
+                        while bits >= 8 { bits -= 8; out.push(((acc >> bits) & 0xff) as u8); }
+                    }
+                    if out.len() == 32 { let mut a=[0u8;32]; a.copy_from_slice(&out); return Some(a); }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn bech32_encode_psk(key: &[u8; 32]) -> String {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    // convert 8-bit to 5-bit, pad
+    let mut vals: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0; let mut bits: u32 = 0;
+    for &b in key { acc = (acc << 8) | b as u32; bits += 8; while bits >= 5 { bits -= 5; vals.push(((acc >> bits) & 31) as u8); } }
+    if bits > 0 { vals.push(((acc << (5 - bits)) & 31) as u8); }
+    let hrp = "soniclink";
+    let mut polymod: u32 = 1;
+    let chk = |v: u32, polymod: &mut u32| {
+        let b = *polymod >> 25;
+        *polymod = (*polymod & 0x1ffffff) << 5 ^ v;
+        const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        for (i, g) in GEN.iter().enumerate() { if (b >> i) & 1 == 1 { *polymod ^= g; } }
+    };
+    for c in hrp.bytes() { chk((c >> 5) as u32, &mut polymod); }
+    chk(0, &mut polymod);
+    for c in hrp.bytes() { chk((c & 31) as u32, &mut polymod); }
+    for &v in &vals { chk(v as u32, &mut polymod); }
+    chk(0, &mut polymod); chk(0, &mut polymod); chk(0, &mut polymod); chk(0, &mut polymod); chk(0, &mut polymod); chk(0, &mut polymod);
+    let checksum_const: u32 = polymod ^ 1;
+    let mut out = String::from("soniclink1");
+    for &v in &vals { out.push(CHARSET[v as usize] as char); }
+    for i in 0..6 { out.push(CHARSET[((checksum_const >> (5 * (5 - i))) & 31) as usize] as char); }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerRole {
     Alpha,
@@ -251,6 +388,12 @@ impl KeyExchangeSession {
         let master = MasterKey::from_raw(okm);
         let code = master.safety_fingerprint();
         Ok((master, code, role))
+    }
+}
+
+impl Default for KeyExchangeSession {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -451,6 +594,7 @@ pub struct SessionCrypto {
     tx_chain: ChainState,
     rx_chains: HashMap<[u8; 4], ChainState>,
     rx_order: VecDeque<[u8; 4]>,
+    stateless_seen: VecDeque<[u8; 32]>,
 }
 
 impl SessionCrypto {
@@ -466,6 +610,7 @@ impl SessionCrypto {
             tx_chain,
             rx_chains: HashMap::new(),
             rx_order: VecDeque::new(),
+            stateless_seen: VecDeque::new(),
         }
     }
 
@@ -533,6 +678,25 @@ impl SessionCrypto {
             st.zeroize();
         }
         self.rx_order.clear();
+        for mut h in self.stateless_seen.drain(..) { h.zeroize(); }
+    }
+
+    fn stateless_fingerprint(packet: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let digest = Sha256::digest(packet); out.copy_from_slice(&digest);
+        out
+    }
+
+    fn check_stateless_replay(&mut self, packet: &[u8]) -> Result<(), CryptoError> {
+        let fp = Self::stateless_fingerprint(packet);
+        if self.stateless_seen.iter().any(|h| h == &fp) {
+            return Err(CryptoError::ReplayDetected(0));
+        }
+        self.stateless_seen.push_back(fp);
+        if self.stateless_seen.len() > 256 {
+            if let Some(mut old) = self.stateless_seen.pop_front() { old.zeroize(); }
+        }
+        Ok(())
     }
 
     fn header_mask(key: &MasterKey, nonce: &[u8; 24]) -> [u8; 8] {
@@ -699,6 +863,7 @@ impl SessionCrypto {
             }
             let sk = self.mission_key.derive_subkey(b"STATELESS-V2");
             let pt = decrypt_with_raw_key(&sk, aead_slice)?;
+            self.check_stateless_replay(packet)?;
             let env = TacticalEnvelope::deserialize(&pt)?;
             return Ok(DecryptedEnvelope {
                 envelope: env,
@@ -828,7 +993,7 @@ impl SessionCrypto {
         }
 
         // 2. Check Chameleon dual-slot (two equal halves)
-        if packet.len() >= 2 * (8 + 24 + 16) && packet.len() % 2 == 0 {
+        if packet.len() >= 2 * (8 + 24 + 16) && packet.len().is_multiple_of(2) {
             let mid = packet.len() / 2;
             let (left, right) = (&packet[..mid], &packet[mid..]);
             for slot in [left, right] {
