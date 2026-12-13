@@ -287,6 +287,17 @@ impl WasmSonicEngine {
         .unwrap_or_else(|_| "{}".into())
     }
 
+    pub fn generate_cover_wav(&self, preset: &str, sample_rate: u32, seconds: f32) -> Vec<u8> {
+        let preset = soniclink_core::wav::CoverPreset::parse(preset).unwrap_or(soniclink_core::wav::CoverPreset::Rain);
+        soniclink_core::wav::generate_cover_wav(preset, sample_rate, seconds)
+    }
+
+    pub fn generate_band_sweep(&self, sample_rate: u32) -> Vec<f32> { SonicEngine::generate_band_sweep(sample_rate) }
+
+    pub fn analyze_band_sweep(&self, samples: &[f32], sample_rate: u32) -> String {
+        serde_json::to_string(&SonicEngine::analyze_band_sweep(samples, sample_rate)).unwrap_or_else(|_| "[]".into())
+    }
+
     pub fn seal_mission_log(&self, log_json: &str) -> Result<Vec<u8>, JsValue> {
         self.inner
             .seal_mission_log(log_json)

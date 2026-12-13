@@ -15,11 +15,18 @@
         <span class="status-dot" id="rxLed"></span>
         <span class="brand-name">SonicLink</span>
         <span id="runtimeSub" class="brand-sub">XChaCha20-Poly1305 · Dynamic FHSS</span>
+        <span id="modePill" class="tag mode-pill mono">WASM PWA</span>
+        <button id="btnBandToggle" class="seg-btn" title="Toggle Audible / Ultrasonic band">AUD</button>
+        <button id="btnProfileToggle" class="seg-btn" title="Toggle Turbo / Robust profile">TURBO</button>
+        <span id="snrPill" class="tag mono">SNR -- dB</span>
+        <span id="sasBadge" class="tag tag-ok hidden">SAS VERIFIED</span>
       </div>
       <div class="top-actions">
         <span id="micBadge" class="tag">Mic Off</span>
         <span id="muteBadge" class="tag tag-warn hidden">TX Muted</span>
         <span id="deadManBadge" class="tag tag-warn hidden">Idle --:--</span>
+        <button id="btnTheme" class="btn-ghost" title="Toggle Tactical Dark / Daylight Field theme">Daylight</button>
+        <button id="btnShortcuts" class="btn-ghost" title="Keyboard shortcuts (?)">?</button>
         <button id="btnToggleChannel" class="btn-ghost">Channel Options</button>
         <button id="btnMic" class="btn-primary">Start Receiver</button>
         <button id="btnStopAll">Stop</button>
@@ -85,6 +92,11 @@
       </div>
       <canvas id="waterfallCanvas" width="840" height="60"></canvas>
     </section>
+    <button id="liveBar" class="live-bar" title="Expand full waterfall">
+      <canvas id="liveMiniCanvas" width="300" height="22"></canvas>
+      <span id="liveState" class="mono">IDLE · no carrier</span>
+      <span id="liveTxEta" class="mono"></span>
+    </button>
 
     <!-- KEY BAR -->
     <section class="panel keybar">
@@ -137,11 +149,15 @@
     </section>
 
     <!-- NAVIGATION TABS -->
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="digital">Messages</button>
-      <button class="tab" data-tab="rgb">Image (SSTV)</button>
-      <button class="tab" data-tab="draw">Sketchpad</button>
-      <button class="tab" data-tab="audit">Diagnostics</button>
+    <nav class="tabs" role="tablist" aria-label="Primary">
+      <button class="tab navitem active" data-tab="digital">Comms</button>
+      <button class="tab navitem" data-tab="sandbox">Sandbox</button>
+      <button class="tab navitem" data-tab="cham">Chameleon</button>
+      <button class="tab navitem" data-tab="rgb">Media · SSTV</button>
+      <button class="tab navitem" data-tab="draw">Sketch</button>
+      <button class="tab navitem" data-tab="stego">Stego-WAV</button>
+      <button class="tab navitem" data-tab="keys">Keys &amp; Pair</button>
+      <button class="tab navitem" data-tab="audit">Diagnostics</button>
     </nav>
 
     <!-- TAB 1: MESSAGES -->
@@ -175,6 +191,8 @@
           <button id="btnGpsFill" class="btn-sm">Use GPS</button>
           <button id="btnSendGrid" class="btn-sm btn-primary">Send Pin</button>
         </div>
+        <canvas id="radarCanvas" width="320" height="320" class="radar-canvas" aria-label="Offline tactical radar"></canvas>
+        <div id="radarPins" class="muted-sm mono"></div>
 
         <div class="toolbar-row">
           <label class="field-inline">
@@ -228,7 +246,14 @@
           </div>
         </div>
         <div id="rxFeed" class="rx-feed">
-          <div class="empty-feed">No transmissions received yet.</div>
+          <div class="empty-feed empty-cards">
+            <p>No transmissions received yet.</p>
+            <div class="quick-cards">
+              <button class="quick-card" data-goto="sandbox"><strong>Try Virtual Sandbox</strong><span>No mic — Node A to simulated channel to Node B</span></button>
+              <button class="quick-card" data-goto="keys"><strong>Pair a Device</strong><span>QR / acoustic X25519, verified SAS</span></button>
+              <button class="quick-card" data-goto="audit"><strong>Test Speaker &amp; Mic</strong><span>1-20 kHz band-sweep probe</span></button>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -315,6 +340,12 @@
       </section>
 
       <section class="panel">
+        <div class="panel-head"><h2>Band Probe - 1-20 kHz Sweep</h2><button id="btnSweepProbe" class="btn-sm">Run Sweep Probe</button></div>
+        <canvas id="sweepCanvas" width="640" height="180" class="sweep-canvas"></canvas>
+        <div id="sweepVerdict" class="muted-sm mono">Not run yet. Plays a 1-20 kHz stepped sweep and plots speaker/mic roll-off.</div>
+      </section>
+
+      <section class="panel">
         <div class="panel-head">
           <h2>Protocol Specification</h2>
         </div>
@@ -327,6 +358,125 @@
         </ul>
       </section>
     </main>
+    <!-- TAB: VIRTUAL AIR-GAP SANDBOX -->
+    <main id="panel-sandbox" class="two-col hidden">
+      <section class="panel">
+        <div class="panel-head"><h2>Virtual Air-Gap Sandbox</h2><span id="sandboxStatus" class="muted-sm">Idle — no mic used</span></div>
+        <div class="row">
+          <button class="btn-chip preset" data-preset="chat">Standard Encrypted Chat</button>
+          <button class="btn-chip preset" data-preset="cham">Chameleon Cover + Secret</button>
+          <button class="btn-chip preset" data-preset="sstv">48x48 Scrambled SSTV</button>
+          <button class="btn-chip preset" data-preset="stego">Stego-WAV Rain Cloak</button>
+        </div>
+        <label class="field-block"><span>Node A message</span>
+          <textarea id="sandboxText" rows="2">SANDBOX DEMO — encrypted acoustic link, no microphone required.</textarea></label>
+        <label class="field-block"><span>AWGN Noise — SNR <b id="sbSnrVal" class="mono">15 dB</b></span>
+          <input type="range" id="sbSnr" min="-10" max="30" value="15" step="1" /></label>
+        <label class="field-block"><span>Room Echo / Multipath <b id="sbEchoVal" class="mono">10%</b></span>
+          <input type="range" id="sbEcho" min="0" max="60" value="10" step="1" /></label>
+        <label class="field-block"><span>Burst Interference <b id="sbBurstVal" class="mono">0 ms</b></span>
+          <input type="range" id="sbBurst" min="0" max="120" value="0" step="5" /></label>
+        <label class="check"><input type="checkbox" id="sbAudition" /><span>Audition Audio (play modulated signal)</span></label>
+        <label class="check"><input type="checkbox" id="sbUlt" /><span>Ultrasonic band</span></label>
+        <label class="check"><input type="checkbox" id="sbTurbo" checked /><span>Turbo profile</span></label>
+        <div class="row">
+          <button id="btnSandboxSend" class="btn-primary">Transmit A to Channel to B</button>
+          <button id="btnSandboxClear" class="btn-sm">Clear Node B</button>
+        </div>
+        <canvas id="sandboxWaterfall" width="840" height="90"></canvas>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Node B (Decrypted)</h2><span id="sandboxFec" class="muted-sm mono"></span></div>
+        <pre id="sandboxRx" class="msg-body">(nothing received yet — press Transmit)</pre>
+        <h2>Channel trace</h2>
+        <div id="sandboxLog" class="muted-sm">—</div>
+      </section>
+    </main>
+
+    <!-- TAB: CHAMELEON -->
+    <main id="panel-cham" class="two-col hidden">
+      <section class="panel">
+        <div class="panel-head"><h2>Chameleon Dual-Slot</h2><span class="muted-sm">Cover key reveals cover slot; mission key reveals mission slot</span></div>
+        <label class="check"><input type="checkbox" id="chkChamEnable" /><span>Enable Chameleon cover layer</span></label>
+        <p class="muted-sm">Set a separate <strong>Cover Key</strong> in the key bar, then write a cover story below. The mission text in Comms is sealed under the mission key; the cover text is sealed under the cover key in the same packet.</p>
+        <label class="field-block"><span>Cover story (shown under cover key only)</span>
+          <input id="inpChamCover" type="text" placeholder="e.g. Weather: rain, light winds." /></label>
+        <div class="row">
+          <button id="btnApplyCham" class="btn-primary">Arm Chameleon</button>
+          <button id="btnChamSim" class="btn-sm">Simulate Cover-Key Decode</button>
+        </div>
+        <div id="chamStatus" class="muted-sm">Chameleon off.</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>How it works</h2></div>
+        <ul class="spec-list">
+          <li><strong>Mission slot</strong> — sealed under the mission key.</li>
+          <li><strong>Cover slot</strong> — sealed under the cover key, indistinguishable wire format.</li>
+          <li>Same burst, two stories — depends who holds which key.</li>
+        </ul>
+      </section>
+    </main>
+
+    <!-- TAB: STEGO-WAV STUDIO -->
+    <main id="panel-stego" class="two-col hidden">
+      <section class="panel">
+        <div class="panel-head"><h2>Stego-WAV Studio</h2><span id="stegoStatus" class="muted-sm">Ready</span></div>
+        <div class="row">
+          <select id="selCoverPreset" aria-label="Procedural cover preset">
+            <option value="rain">Soft Rain</option>
+            <option value="pad">Ambient Pad</option>
+            <option value="vinyl">Vinyl Hum</option>
+          </select>
+          <label class="field-inline"><span>Duration (s)</span><input id="inpCoverSecs" type="number" value="30" min="5" max="120" style="width:70px" /></label>
+          <button id="btnGenCover" class="btn-sm">Generate Cover WAV</button>
+        </div>
+        <div id="stegoDrop" class="dropzone" tabindex="0">
+          <p><strong>Drop a carrier .wav here</strong> or click to choose.</p>
+          <p class="muted-sm">Custom WAV is low-passed at 14.2 kHz; the payload rides at 17.3-19.9 kHz.</p>
+          <input type="file" id="fileStegoCarrier2" accept=".wav,audio/wav" hidden />
+        </div>
+        <div class="row">
+          <button id="btnEmbedStego" class="btn-primary">Embed &amp; Download Stego-WAV</button>
+          <span id="stegoCarrierName" class="muted-sm mono"></span>
+        </div>
+        <canvas id="stegoSpectrum" width="640" height="90" class="stego-spectrum"></canvas>
+        <div class="muted-sm mono">Carrier &le;14.2 kHz low-pass · Stego carrier 17.3-19.9 kHz</div>
+        <div class="audio-compare">
+          <label>Original <audio id="audioOrig" controls></audio></label>
+          <label>Stego <audio id="audioStego" controls></audio></label>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>Decode a Stego-WAV</h2></div>
+        <div id="stegoDropDecode" class="dropzone" tabindex="0">
+          <p><strong>Drop a stego .wav here</strong> or click to choose.</p>
+          <input type="file" id="fileStegoDecode" accept=".wav,audio/wav" hidden />
+        </div>
+        <pre id="stegoDecoded" class="msg-body">(nothing decoded yet)</pre>
+      </section>
+    </main>
+
+    <!-- TAB: KEYS & PAIR -->
+    <main id="panel-keys" class="two-col hidden">
+      <section class="panel">
+        <div class="panel-head"><h2>Keys &amp; Pairing</h2><span class="muted-sm">X25519 QR / acoustic, SAS-verified</span></div>
+        <p class="muted-sm">Pairing, PSK import/generate and the cover key live in the key bar above (Apply Key, New PSK, Import PSK, Pair, Cover Key). Use <strong>?</strong> for shortcuts.</p>
+        <div id="keysSummary" class="mono muted-sm">No pairing yet.</div>
+      </section>
+    </main>
+
+    <dialog id="shortcutsModal" class="modal">
+      <h2>Keyboard shortcuts</h2>
+      <ul class="spec-list">
+        <li><kbd>Ctrl+Shift+X</kbd> Emergency RAM wipe</li>
+        <li><kbd>Ctrl+Enter</kbd> Transmit message</li>
+        <li><kbd>?</kbd> This dialog</li>
+        <li><kbd>1</kbd>–<kbd>7</kbd> Switch tabs</li>
+      </ul>
+      <button id="btnCloseShortcuts" class="btn-primary">Close</button>
+    </dialog>
+    <div id="toasts" aria-live="polite"></div>
+
   </div>
 
   <script type="module" src="/src/main.ts"></script>

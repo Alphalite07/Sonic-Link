@@ -225,7 +225,8 @@ fn main() {
         "encode" => {
             let mut e = engine_with(a.req("key"));
             apply_modem(&mut e, &a);
-            let text = read_text_in(a.req("text"));
+            let text_arg = a.req("text");
+            let text = if std::path::Path::new(text_arg).exists() { read_text_in(text_arg) } else { text_arg.to_string() };
             let cover = a.get("cover").map(|s| s.to_string());
             match e.export_text_wav(&text, 0, false, false, cover.as_deref()) {
                 Ok(wav) => {
@@ -254,7 +255,8 @@ fn main() {
         }
         "stego-embed" => {
             let mut e = engine_with(a.req("key"));
-            let text = read_text_in(a.req("text"));
+            let text_arg = a.req("text");
+            let text = if std::path::Path::new(text_arg).exists() { read_text_in(text_arg) } else { text_arg.to_string() };
             let carrier: Vec<u8> = if let Some(p) = a.get("procedural") {
                 let preset = CoverPreset::parse(p).unwrap_or_else(|| {
                     eprintln!("--procedural must be rain|pad|vinyl");

@@ -16,6 +16,7 @@ pub enum AudioCommand {
     SetLoopback(bool),
     SetAnalogMode(bool),
     RunCalibrationProbe,
+    RunBandSweep,
 }
 
 #[derive(Clone)]
@@ -84,6 +85,8 @@ fn run_audio_thread(
     let mut probe_until: Option<Instant> = None;
     let mut probe_buf: Vec<f32> = Vec::new();
     let mut temp_mic_for_probe = false;
+    let mut sweep_until: Option<Instant> = None;
+    let mut sweep_buf: Vec<f32> = Vec::new();
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -142,6 +145,19 @@ fn run_audio_thread(
                     let chirp = SonicEngine::generate_calibration_chirp(out_sr);
                     play_queue.push_all(&chirp);
                 }
+                AudioCommand::RunBandSweep => {
+                    if in_stream.is_none() {
+                        if let Some((stream, sr)) = start_input_stream(&host, mic_tx.clone(), &want_in) {
+                            in_sr = sr;
+                            in_stream = Some(stream);
+                            temp_mic_for_probe = true;
+                        }
+                    }
+                    sweep_buf.clear();
+                    let sweep = SonicEngine::generate_band_sweep(out_sr);
+                    sweep_until = Some(Instant::now() + Duration::from_millis((sweep.len() as f32 / out_sr as f32 * 1000.0) as u64 + 500));
+                    play_queue.push_all(&sweep);
+                }
                 AudioCommand::StopTx => {
                     play_queue.clear();
                     last_tx_active = None;
@@ -163,7 +179,7 @@ fn run_audio_thread(
             last_tx_active = Some(Instant::now());
         }
         let self_muted = !loopback_mode
-            && probe_until.is_none()
+            && probe_until.is_none() && sweep_until.is_none()
             && last_tx_active.is_some_and(|t| t.elapsed() < Duration::from_millis(320));
 
         if self_muted != was_self_muted {
@@ -177,6 +193,16 @@ fn run_audio_thread(
         }
 
         while let Ok(mono_samples) = mic_rx.try_recv() {
+            if let Some(deadline) = sweep_until {
+                sweep_buf.extend_from_slice(&mono_samples);
+                if Instant::now() >= deadline {
+                    let pts = SonicEngine::analyze_band_sweep(&sweep_buf, in_sr);
+                    let _ = app.emit("sweep-result", &pts);
+                    sweep_buf.clear(); sweep_until = None;
+                    if temp_mic_for_probe { in_stream = None; temp_mic_for_probe = false; }
+                }
+                continue;
+            }
             if let Some(deadline) = probe_until {
                 probe_buf.extend_from_slice(&mono_samples);
                 if Instant::now() >= deadline {

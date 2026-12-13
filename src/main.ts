@@ -19,6 +19,16 @@ import {
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
+function toast(msg: string, kind: "ok" | "err" | "" = ""): void {
+  const box = document.getElementById("toasts");
+  if (!box) return;
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
 const txRgbCtx = $<HTMLCanvasElement>("txRgbCanvas").getContext("2d")!;
 const rxRgbCtx = $<HTMLCanvasElement>("rxRgbCanvas").getContext("2d")!;
 const txDrawCanvas = $<HTMLCanvasElement>("txDrawCanvas");
@@ -90,6 +100,23 @@ function heatColor(v: number): string {
 function drawTelemetry(t: RxTelemetry) {
   $("telState").textContent = t.state;
   $("telSnr").textContent = t.snr_db > 0 ? `SNR +${t.snr_db.toFixed(1)} dB` : "SNR -- dB";
+  const snrTxt = t.snr_db > 0 ? `SNR +${t.snr_db.toFixed(1)} dB` : "SNR -- dB";
+  const pill = $("snrPill"); if (pill) pill.textContent = snrTxt;
+  const ls = $("liveState"); if (ls) ls.textContent = `${t.state} · ${snrTxt}`;
+  const mini = $("liveMiniCanvas") as HTMLCanvasElement | null;
+  if (mini) {
+    const mctx = mini.getContext("2d");
+    if (mctx) {
+      mctx.fillStyle = "#05070a"; mctx.fillRect(0, 0, mini.width, mini.height);
+      const bw = mini.width / Math.max(1, t.bins.length);
+      for (let i = 0; i < t.bins.length; i++) {
+        const v = t.bins[i] ?? 0;
+        mctx.fillStyle = t.active_slots.includes(i) ? "#eceff4" : "#22d3ee";
+        const h = Math.max(1, v * (mini.height - 2));
+        mctx.fillRect(i * bw, mini.height - h, Math.max(1, bw - 1), h);
+      }
+    }
+  }
   const endHz = t.band_start_hz + (t.bins.length - 1) * t.band_step_hz;
   $("telBand").textContent = `${Math.round(t.band_start_hz)}–${Math.round(endHz)} Hz`;
 
@@ -245,7 +272,7 @@ function handleDecodedText(ev: SonicTextEvent) {
   if (isFlash) badges.push({ text: "Priority", cls: "tag-warn" });
   if (ev.is_cover_layer) badges.push({ text: "Cover", cls: "tag-info" });
   if (ev.forward_secret) badges.push({ text: `#${ev.seq}`, cls: "tag-ok mono" });
-  if (ev.fec_repaired > 0) badges.push({ text: `FEC ${ev.fec_repaired}B`, cls: "tag-warn" });
+  if (ev.fec_repaired > 0) badges.push({ text: `RS-FEC repaired ${ev.fec_repaired}B`, cls: "tag-warn" });
   if (ev.snr_db > 0) badges.push({ text: `+${ev.snr_db.toFixed(1)} dB`, cls: "mono" });
 
   const cls = isDuress ? "duress" : ev.is_cover_layer ? "cover" : isFlash ? "flash" : "";
@@ -304,7 +331,7 @@ function handleDecodedFile(ev: SonicFileEvent) {
     { text: `${ev.bytes.length} B`, cls: "mono" },
     { text: ev.sha256_short, cls: "tag-ok mono" },
   ];
-  if (ev.fec_repaired > 0) badges.push({ text: `FEC ${ev.fec_repaired}B`, cls: "tag-warn" });
+  if (ev.fec_repaired > 0) badges.push({ text: `RS-FEC repaired ${ev.fec_repaired}B`, cls: "tag-warn" });
 
   appendRxCard(
     `${ev.callsign || "Unit"} · ${ts}`,
@@ -352,6 +379,7 @@ function handleDecodedGrid(ev: SonicGridEvent) {
       onClick: () => navigator.clipboard.writeText(coords),
     }
   );
+  addRadarPin(ev.lat, ev.lon, ev.label || "Waypoint", ev.callsign);
   maybeAutoAck(ev.seq);
   refreshAudit();
 }
@@ -487,9 +515,10 @@ document.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
     const tab = btn.dataset.tab!;
     document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    ["digital", "rgb", "draw", "audit"].forEach((t) =>
-      $(`panel-${t}`).classList.toggle("hidden", t !== tab)
-    );
+    ["digital", "sandbox", "cham", "rgb", "draw", "stego", "keys", "audit"].forEach((t) => {
+      const el = document.getElementById(`panel-${t}`);
+      if (el) el.classList.toggle("hidden", t !== tab);
+    });
     await backend.setRxMode(tab === "rgb" ? "analog" : "digital");
     if (tab === "audit") refreshAudit();
   };
@@ -507,7 +536,7 @@ $("btnMic").onclick = async () => {
     $("btnMic").textContent = "Start Receiver";
     $("btnMic").className = "btn-primary";
     $("micBadge").textContent = "Mic Error";
-    alert(`Mic error: ${err}`);
+    toast(`Mic error: ${err}`, "err");
   }
 };
 
@@ -624,7 +653,7 @@ $("btnImportPsk").onclick = async () => {
     $("keyFp").className = "tag tag-ok mono";
     refreshAudit();
   } catch (err) {
-    alert(String(err));
+    toast(String(err), "err");
   }
 };
 
@@ -693,6 +722,8 @@ async function finalizePairing(peerPayload: string) {
     $("keyFp").textContent = fp;
     $("keyFp").className = "tag tag-ok mono";
     $("qrStatus").textContent = `Paired. Verify SAS: ${fp}`;
+    $("sasBadge")?.classList.remove("hidden");
+    const ks = $("keysSummary"); if (ks) ks.textContent = `SAS ${fp} — paired`;
     $("acousticPeerBanner").classList.add("hidden");
     pendingAcousticPeerQr = "";
     myQrPayload = "";
@@ -763,7 +794,7 @@ $("btnSendText").onclick = async () => {
   if (!text) return;
   $("txTextStatus").textContent = "Ratcheting + Dynamic FHSS Modulating...";
   const metric = await backend.sendTextTactical(text, currentTxOpts());
-  $("txTextStatus").textContent = `Transmitted (${metric}${isTauri() ? "B" : "s burst"})`;
+  $("txTextStatus").textContent = `Modulating → Sent (${metric}${isTauri() ? "B" : "s burst"}) · awaiting ACK ✓`;
   refreshAudit();
 };
 
@@ -781,7 +812,7 @@ $("btnToggleGrid").onclick = () => $("gridDrawer").classList.toggle("hidden");
 
 $("btnGpsFill").onclick = () => {
   if (!navigator.geolocation) {
-    alert("Geolocation API unavailable on this device.");
+    toast("Geolocation API unavailable on this device.", "err");
     return;
   }
   navigator.geolocation.getCurrentPosition(
@@ -789,7 +820,7 @@ $("btnGpsFill").onclick = () => {
       $<HTMLInputElement>("inpLat").value = pos.coords.latitude.toFixed(6);
       $<HTMLInputElement>("inpLon").value = pos.coords.longitude.toFixed(6);
     },
-    (err) => alert(`GPS error: ${err.message}`)
+    (err) => toast(`GPS error: ${err.message}`, "err")
   );
 };
 
@@ -797,7 +828,7 @@ $("btnSendGrid").onclick = async () => {
   const lat = parseFloat($<HTMLInputElement>("inpLat").value);
   const lon = parseFloat($<HTMLInputElement>("inpLon").value);
   if (Number.isNaN(lat) || Number.isNaN(lon)) {
-    alert("Enter valid decimal Latitude and Longitude.");
+    toast("Enter valid decimal Latitude and Longitude.", "err");
     return;
   }
   const label = $<HTMLInputElement>("inpGridLabel").value || "LZ ALPHA";
@@ -838,7 +869,7 @@ $("fileStegoCarrier").onchange = async (e) => {
     $("txTextStatus").textContent = `Stego-WAV ready (${(stegoWav.length / 1024).toFixed(1)} KB)`;
     refreshAudit();
   } catch (err) {
-    alert(`Stego-WAV failed: ${err}`);
+    toast(`Stego-WAV failed: ${err}`, "err");
   } finally {
     (e.target as HTMLInputElement).value = "";
   }
@@ -854,7 +885,7 @@ $("fileWav").onchange = async (e) => {
     $("txTextStatus").textContent = `Decoded ${file.name}`;
     refreshAudit();
   } catch (err) {
-    alert(`WAV decode error: ${err}`);
+    toast(`WAV decode error: ${err}`, "err");
   } finally {
     (e.target as HTMLInputElement).value = "";
   }
@@ -871,7 +902,7 @@ $("fileDropTx").onchange = async (e) => {
     $("txTextStatus").textContent = `Transmitted file: ${file.name}`;
     refreshAudit();
   } catch (err) {
-    alert(String(err));
+    toast(String(err), "err");
   } finally {
     (e.target as HTMLInputElement).value = "";
   }
@@ -883,7 +914,7 @@ $("btnProbeHw").onclick = async () => {
     await backend.runCalibrationProbe();
   } catch (err) {
     $("btnProbeHw").textContent = "Probe Hardware";
-    alert(`Probe error: ${err}`);
+    toast(`Probe error: ${err}`, "err");
   }
 };
 
@@ -939,7 +970,7 @@ $("fileOpenLog").onchange = async (e) => {
     }
     $("txTextStatus").textContent = `Opened ${parsed.entries.length} archived entries`;
   } catch (err) {
-    alert(`Cannot open .soniclog: ${err}`);
+    toast(`Cannot open .soniclog: ${err}`, "err");
   } finally {
     (e.target as HTMLInputElement).value = "";
   }
@@ -1267,3 +1298,494 @@ function gridBearingInfo(lat: number, lon: number): string {
   const compass = ["N","NE","E","SE","S","SW","W","NW"][Math.round(brg / 45) % 8];
   return ` \u00b7 ${dist >= 1000 ? (dist/1000).toFixed(2)+" km" : Math.round(dist)+" m"} @ ${brg.toFixed(0)}\u00b0 ${compass}`;
 }
+
+/* ---------------- FLAGSHIP: theme, toggles, shortcuts, live bar ---------------- */
+const FLAGSHIP_TABS = ["digital", "sandbox", "cham", "rgb", "draw", "stego", "keys", "audit"];
+function flagSwitchTab(tab: string): void {
+  const btn = document.querySelector<HTMLButtonElement>(`.tab[data-tab="${tab}"]`);
+  btn?.click();
+}
+document.querySelectorAll<HTMLButtonElement>(".quick-card").forEach((b) => {
+  b.onclick = () => flagSwitchTab(b.dataset.goto || "sandbox");
+});
+
+$("btnTheme").onclick = () => {
+  const dark = document.body.dataset.theme !== "daylight";
+  document.body.dataset.theme = dark ? "daylight" : "tactical";
+  $("btnTheme").textContent = dark ? "Tactical" : "Daylight";
+  try { localStorage.setItem("soniclink-theme", document.body.dataset.theme); } catch { /* private mode */ }
+};
+try {
+  const saved = localStorage.getItem("soniclink-theme");
+  if (saved === "daylight") { document.body.dataset.theme = "daylight"; $("btnTheme").textContent = "Tactical"; }
+} catch { /* ignore */ }
+
+function syncBandProfileButtons(): void {
+  const ult = $<HTMLInputElement>("chkUltrasonic").checked;
+  const turbo = $<HTMLInputElement>("chkTurbo").checked;
+  const bb = $("btnBandToggle"); bb.textContent = ult ? "ULT" : "AUD"; bb.classList.toggle("ult", ult);
+  const pb = $("btnProfileToggle"); pb.textContent = turbo ? "TURBO" : "ROBUST";
+}
+$("btnBandToggle").onclick = () => {
+  const c = $<HTMLInputElement>("chkUltrasonic");
+  c.checked = !c.checked;
+  c.dispatchEvent(new Event("change"));
+  syncBandProfileButtons();
+};
+$("btnProfileToggle").onclick = () => {
+  const c = $<HTMLInputElement>("chkTurbo");
+  c.checked = !c.checked;
+  c.dispatchEvent(new Event("change"));
+  syncBandProfileButtons();
+};
+syncBandProfileButtons();
+
+$("liveBar").onclick = () => {
+  const spec = document.querySelector(".spectrum-panel");
+  spec?.scrollIntoView({ behavior: "smooth", block: "center" });
+};
+const shortcutsModal = $("shortcutsModal") as HTMLDialogElement;
+$("btnShortcuts").onclick = () => shortcutsModal.showModal();
+$("btnCloseShortcuts").onclick = () => shortcutsModal.close();
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target as HTMLElement)?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    document.getElementById("btnSendText")?.click();
+    return;
+  }
+  if (typing) return;
+  if (e.key === "?") { e.preventDefault(); shortcutsModal.showModal(); return; }
+  const n = Number(e.key);
+  if (n >= 1 && n <= FLAGSHIP_TABS.length) flagSwitchTab(FLAGSHIP_TABS[n - 1]);
+});
+backend.init().then(() => {
+  $("modePill").textContent = isTauri() ? "NATIVE" : "WASM PWA";
+}).catch(() => {});
+
+/* ---------------- OFFLINE TACTICAL RADAR ---------------- */
+type RadarPin = { lat: number; lon: number; label: string; from: string };
+const radarPins: RadarPin[] = [];
+function haversineM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000, rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad, dLon = (lon2 - lon1) * rad;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rad = Math.PI / 180;
+  const y = Math.sin((lon2 - lon1) * rad) * Math.cos(lat2 * rad);
+  const x = Math.cos(lat1 * rad) * Math.sin(lat2 * rad) - Math.sin(lat1 * rad) * Math.cos(lat2 * rad) * Math.cos((lon2 - lon1) * rad);
+  return ((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360;
+}
+function fmtDist(m: number): string {
+  return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
+}
+function addRadarPin(lat: number, lon: number, label: string, from: string): void {
+  radarPins.push({ lat, lon, label, from });
+  if (radarPins.length > 24) radarPins.shift();
+  drawRadar();
+}
+function drawRadar(): void {
+  const c = $("radarCanvas") as HTMLCanvasElement | null;
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  const W = c.width, H = c.height, cx = W / 2, cy = H / 2, R = Math.min(W, H) / 2 - 14;
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(120,140,160,.45)"; ctx.fillStyle = "rgba(120,140,160,.9)";
+  ctx.font = "10px ui-monospace, monospace"; ctx.lineWidth = 1;
+  for (const f of [0.33, 0.66, 1]) {
+    ctx.beginPath(); ctx.arc(cx, cy, R * f, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.beginPath(); ctx.moveTo(cx, 4); ctx.lineTo(cx, H - 4); ctx.moveTo(4, cy); ctx.lineTo(W - 4, cy); ctx.stroke();
+  ctx.fillText("N", cx - 3, 12); ctx.fillText("S", cx - 3, H - 4);
+  ctx.fillText("E", W - 10, cy + 3); ctx.fillText("W", 4, cy + 3);
+  const myLat = parseFloat($<HTMLInputElement>("inpLat")?.value ?? "");
+  const myLon = parseFloat($<HTMLInputElement>("inpLon")?.value ?? "");
+  const haveFix = !Number.isNaN(myLat) && !Number.isNaN(myLon);
+  let maxD = 1;
+  const rows: string[] = [];
+  if (haveFix) {
+    for (const pin of radarPins) maxD = Math.max(maxD, haversineM(myLat, myLon, pin.lat, pin.lon));
+    ctx.fillStyle = "#34d399"; ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(180,200,220,.95)";
+    ctx.fillText("YOU", cx + 7, cy + 3);
+    for (const pin of radarPins) {
+      const d = haversineM(myLat, myLon, pin.lat, pin.lon);
+      const brg = bearingDeg(myLat, myLon, pin.lat, pin.lon);
+      const a = (brg - 90) * Math.PI / 180;
+      const rr = Math.max(6, (d / maxD) * R);
+      const x = cx + rr * Math.cos(a), y = cy + rr * Math.sin(a);
+      ctx.fillStyle = "#f59e0b"; ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(180,200,220,.95)";
+      ctx.fillText(`${pin.label} ${fmtDist(d)}@${Math.round(brg)}°`, x + 7, y + 3);
+      rows.push(`${pin.label} (${pin.from}) ${fmtDist(d)} @ ${Math.round(brg)}°`);
+    }
+  } else {
+    ctx.fillStyle = "rgba(180,200,220,.9)";
+    ctx.fillText("Set own lat/lon above, then GPS fill or send a pin.", 18, cy + 4);
+    rows.push(...radarPins.map((pin) => `${pin.label} (${pin.from}) ${pin.lat.toFixed(5)}, ${pin.lon.toFixed(5)}`));
+  }
+  const rp = $("radarPins"); if (rp) rp.textContent = rows.join(" · ");
+}
+$("inpLat")?.addEventListener("change", drawRadar);
+$("inpLon")?.addEventListener("change", drawRadar);
+drawRadar();
+
+/* ---------------- BAND SWEEP PROBE ---------------- */
+function drawSweep(pts: { hz: number; db: number }[]): void {
+  const c = $("sweepCanvas") as HTMLCanvasElement | null;
+  if (!c || !pts.length) return;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  const W = c.width, H = c.height, pad = 44;
+  const xFor = (hz: number) => pad + ((Math.log10(hz) - 3) / (Math.log10(20000) - 3)) * (W - pad - 12);
+  const yFor = (db: number) => 10 + ((0 - Math.max(-60, db)) / 60) * (H - 40);
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(120,140,160,.5)"; ctx.fillStyle = "rgba(140,160,180,.95)";
+  ctx.font = "10px ui-monospace, monospace"; ctx.lineWidth = 1;
+  for (const db of [0, -20, -40, -60]) {
+    ctx.beginPath(); ctx.moveTo(pad, yFor(db)); ctx.lineTo(W - 12, yFor(db)); ctx.stroke();
+    ctx.fillText(`${db}dB`, 4, yFor(db) + 3);
+  }
+  for (const hz of [1000, 2000, 5000, 10000, 17300, 19900, 20000]) {
+    ctx.fillText(hz >= 1000 ? `${hz / 1000}k` : `${hz}`, xFor(hz) - 8, H - 8);
+  }
+  ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const x = xFor(p.hz), y = yFor(p.db);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  const at = (hz: number) => pts.reduce((best, p) => Math.abs(Math.log10(p.hz / hz)) < Math.abs(Math.log10(best.hz / hz)) ? p : best, pts[0]).db;
+  const aud = Math.max(at(2000), at(5000));
+  const ult = Math.min(at(17300), at(19900));
+  const verdict = ult >= -12 ? "PASS — ultrasonic supported (ULT ≥ -12 dB)" : ult >= -30 ? "WARN — ultrasonic weak; prefer Audible" : "FAIL — ultrasonic attenuated; use Audible band";
+  const v = $("sweepVerdict");
+  if (v) v.textContent = `${verdict} · AUD ${aud.toFixed(1)} dB · ULT ${ult.toFixed(1)} dB (relative to peak tone)`;
+  toast(verdict, ult >= -12 ? "ok" : "err");
+}
+document.getElementById("sweepCanvas")?.addEventListener("click", () => {});
+
+/* ---------------- VIRTUAL AIR-GAP SANDBOX ---------------- */
+let sbSeed = 22222;
+function sbNoise(amp: number): number {
+  sbSeed ^= sbSeed << 13; sbSeed ^= sbSeed >> 17; sbSeed ^= sbSeed << 5;
+  return (sbSeed / 4294967295 - 0.5) * 2 * amp;
+}
+function sbBandEnergy(pcm: Float32Array, sr: number): void {
+  const c = $("sandboxWaterfall") as HTMLCanvasElement | null;
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  const bins = 128, win = 1024;
+  ctx.fillStyle = "#05070a"; ctx.fillRect(0, 0, c.width, c.height);
+  const bw = c.width / bins;
+  for (let b = 0; b < bins; b++) {
+    const hz = 800 + b * ((20000 - 800) / bins);
+    const start = Math.floor((b / bins) * Math.max(0, pcm.length - win));
+    let re = 0, im = 0;
+    const w = 2 * Math.PI * hz / sr;
+    for (let n = 0; n < win && start + n < pcm.length; n++) {
+      const s = pcm[start + n] * (0.5 - 0.5 * Math.cos(2 * Math.PI * n / win));
+      re += s * Math.cos(w * n); im -= s * Math.sin(w * n);
+    }
+    const mag = Math.min(1, Math.sqrt(re * re + im * im) / (win * 0.18));
+    const h = Math.max(1, mag * (c.height - 6));
+    ctx.fillStyle = mag > 0.5 ? "#eceff4" : "#22d3ee";
+    ctx.fillRect(b * bw, c.height - h, Math.max(1, bw - 1), h);
+  }
+}
+function wavToPcm(bytes: Uint8Array): { pcm: Float32Array; sr: number } {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const s16 = (o: number) => dv.getUint16(o, true);
+  const s32 = (o: number) => dv.getUint32(o, true);
+  let sr = 48000, bits = 16, pos = 12;
+  let dataOff = -1, dataLen = 0;
+  while (pos + 8 <= bytes.length) {
+    const id = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+    const sz = s32(pos + 4);
+    if (id === "fmt ") { sr = s32(pos + 12) || 48000; bits = s16(pos + 22); }
+    if (id === "data") { dataOff = pos + 8; dataLen = sz; break; }
+    pos += 8 + sz + (sz % 2);
+  }
+  const n = Math.max(0, Math.floor(dataLen / (bits / 8)));
+  const pcm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = dataOff + i * (bits / 8);
+    if (bits === 16) pcm[i] = dv.getInt16(o, true) / 32768;
+    else if (bits === 24) {
+      const v = bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16);
+      pcm[i] = (v & 0x800000 ? v - 0x1000000 : v) / 8388608;
+    } else if (bits === 32) pcm[i] = dv.getFloat32(o, true);
+  }
+  return { pcm, sr };
+}
+function pcmToWav16(pcm: Float32Array, sr: number): Uint8Array {
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const dv = new DataView(buf);
+  const wstr = (o: number, s: string) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); dv.setUint32(4, 36 + pcm.length * 2, true); wstr(8, "WAVEfmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  wstr(36, "data"); dv.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) {
+    const v = Math.max(-1, Math.min(1, pcm[i]));
+    dv.setInt16(44 + i * 2, Math.round(v * 32767), true);
+  }
+  return new Uint8Array(buf);
+}
+async function sandboxRun(kind: string): Promise<void> {
+  const status = $("sandboxStatus");
+  status.textContent = "Encoding Node A…";
+  const snrDb = Number(($("sbSnr") as HTMLInputElement).value);
+  const echo = Number(($("sbEcho") as HTMLInputElement).value) / 100;
+  const burstMs = Number(($("sbBurst") as HTMLInputElement).value);
+  const ult = $<HTMLInputElement>("sbUlt").checked;
+  const turbo = $<HTMLInputElement>("sbTurbo").checked;
+  const savedUlt = $<HTMLInputElement>("chkUltrasonic").checked;
+  const savedTurbo = $<HTMLInputElement>("chkTurbo").checked;
+  try {
+    await backend.setBand(ult);
+    await backend.setProfile(turbo);
+    let wav: Uint8Array;
+    let note = "";
+    if (kind === "stego") {
+      const cover = $<HTMLTextAreaElement>("sandboxText").value || "STEGO SANDBOX";
+      const carrier = await backend.generateCoverWav("rain", 30);
+      wav = await backend.embedTextInWavCarrier(carrier, cover, { ttlSecs: 0, duress: false, flash: false, coverText: "" });
+      note = "stego rain cloak";
+    } else if (kind === "sstv") {
+      const rgb: number[] = [];
+      for (let y = 0; y < 48; y++) for (let x = 0; x < 48; x++) rgb.push((x * 5) % 256, (y * 5) % 256, ((x + y) * 3) % 256);
+      const w = backend.wasmEngine();
+      if (!w) throw new Error("WASM engine unavailable in this runtime for SSTV sandbox");
+      const pcm = w.encode_rgb_image(rgb, backend.sampleRate()) as Float32Array;
+      wav = pcmToWav16(new Float32Array(pcm), backend.sampleRate());
+      note = "48x48 scrambled SSTV (analog RX)";
+    } else if (kind === "cham") {
+      const cover = $<HTMLInputElement>("inpChamCover").value || "Weather: rain, light winds.";
+      wav = await backend.exportTextWav($<HTMLTextAreaElement>("sandboxText").value, { ttlSecs: 0, duress: false, flash: false, coverText: cover });
+      note = "chameleon dual slot";
+    } else {
+      wav = await backend.exportTextWav($<HTMLTextAreaElement>("sandboxText").value || "SANDBOX DEMO", { ttlSecs: 0, duress: false, flash: false, coverText: "" });
+      note = "encrypted chat";
+    }
+    status.textContent = `Through channel (${note})…`;
+    const { pcm, sr } = wavToPcm(wav);
+    const sigRms = 0.3;
+    const noiseAmp = sigRms * Math.pow(10, -snrDb / 20);
+    const air = new Float32Array(pcm.length + Math.floor(sr * 0.35) + 2048);
+    const delay = Math.floor(sr * 0.05);
+    sbSeed = 22222 + Math.floor(Math.random() * 100000);
+    for (let i = 0; i < pcm.length; i++) {
+      let v = pcm[i] * 0.55 + sbNoise(noiseAmp);
+      if (echo > 0 && i >= delay) v += pcm[i - delay] * 0.55 * echo;
+      air[1024 + i] = Math.max(-1, Math.min(1, v));
+    }
+    if (burstMs > 0) {
+      const start = Math.floor(air.length / 2);
+      const n = Math.floor(burstMs / 1000 * sr);
+      for (let i = start; i < Math.min(air.length, start + n); i++) air[i] = sbNoise(0.6);
+    }
+    sbBandEnergy(air, sr);
+    if ($<HTMLInputElement>("sbAudition").checked) backend.auditionPcm(air);
+    const evs = await backend.decodeWavBytesCapture(pcmToWav16(air, sr));
+    const msgs = evs.map((e) => {
+      const x: any = e as any;
+      if (x.text) return x.text;
+      if (x.code) return x.code;
+      if (x.filename) return `[file ${x.filename} ${x.bytes?.length ?? 0}B]`;
+      return JSON.stringify(x);
+    });
+    const fec = evs.reduce((a, e) => a + (((e as any).fec_repaired as number) || 0), 0);
+    $("sandboxRx").textContent = msgs.length ? msgs.join("\n") : "(no authenticated decode — raise SNR, cut burst/echo, or check band/profile)";
+    $("sandboxFec").textContent = fec > 0 ? `RS-FEC repaired ${fec}B` : "";
+    $("sandboxLog").textContent = `${note} · SNR ${snrDb}dB · echo ${Math.round(echo * 100)}% · burst ${burstMs}ms · ${ult ? "ULT" : "AUD"} · ${turbo ? "TURBO" : "ROBUST"} · ${msgs.length} message(s)`;
+    status.textContent = msgs.length ? "Decoded on Node B ✓" : "No decode — adjust channel";
+    toast(msgs.length ? "Sandbox: decrypted on Node B" : "Sandbox: no authenticated decode", msgs.length ? "ok" : "err");
+  } catch (err) {
+    status.textContent = `Sandbox error: ${err}`;
+    toast(`Sandbox error: ${err}`, "err");
+  } finally {
+    await backend.setBand(savedUlt);
+    await backend.setProfile(savedTurbo);
+  }
+}
+$("btnSandboxSend").onclick = () => void sandboxRun("chat");
+$("btnSandboxClear").onclick = () => {
+  $("sandboxRx").textContent = "(nothing received yet — press Transmit)";
+  $("sandboxFec").textContent = "";
+  $("sandboxLog").textContent = "—";
+};
+document.querySelectorAll<HTMLButtonElement>(".preset").forEach((b) => {
+  b.onclick = () => {
+    const k = b.dataset.preset || "chat";
+    if (k === "cham") {
+      $<HTMLInputElement>("sbUlt").checked = false;
+      $<HTMLInputElement>("sbTurbo").checked = true;
+      $<HTMLTextAreaElement>("sandboxText").value = "CLASSIFIED RENDEZVOUS 04:00 NORTH RIDGE";
+    } else if (k === "sstv") {
+      $<HTMLInputElement>("sbUlt").checked = false;
+      $<HTMLInputElement>("sbTurbo").checked = false;
+    } else if (k === "stego") {
+      $<HTMLTextAreaElement>("sandboxText").value = "STEGO DEAD DROP — RAIN CLOAK";
+    } else {
+      $<HTMLTextAreaElement>("sandboxText").value = "SANDBOX DEMO — encrypted acoustic link, no microphone required.";
+    }
+    void sandboxRun(k);
+  };
+});
+for (const [id, val, fmt] of [
+  ["sbSnr", "sbSnrVal", (v: string) => `${v} dB`],
+  ["sbEcho", "sbEchoVal", (v: string) => `${v}%`],
+  ["sbBurst", "sbBurstVal", (v: string) => `${v} ms`],
+] as const) {
+  const el = document.getElementById(id) as HTMLInputElement | null;
+  el?.addEventListener("input", () => {
+    const out = document.getElementById(val);
+    if (out) out.textContent = fmt(el.value);
+  });
+}
+
+/* ---------------- STEGO STUDIO ---------------- */
+let stegoCarrier: Uint8Array | null = null;
+function drawStegoSpectrum(wav: Uint8Array | null): void {
+  const c = $("stegoSpectrum") as HTMLCanvasElement | null;
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = "rgba(120,140,160,.5)"; ctx.fillStyle = "rgba(140,160,180,.95)";
+  ctx.font = "10px ui-monospace, monospace";
+  const xFor = (hz: number) => (hz / 22050) * c.width;
+  ctx.fillRect(xFor(14200), 0, 1, c.height - 12);
+  ctx.fillText("14.2k LPF", xFor(14200) + 3, 12);
+  ctx.fillStyle = "rgba(167,139,250,.25)";
+  ctx.fillRect(xFor(17300), 0, xFor(19900) - xFor(17300), c.height - 12);
+  ctx.fillStyle = "rgba(167,139,250,.95)";
+  ctx.fillText("17.3-19.9k stego", xFor(17300) + 3, 12);
+  if (!wav) return;
+  const { pcm, sr } = wavToPcm(wav);
+  const bins = 96, win = 2048;
+  for (let b = 0; b < bins; b++) {
+    const hz = 200 + b * ((20000 - 200) / bins);
+    const w = 2 * Math.PI * hz / sr;
+    let re = 0, im = 0;
+    const start = Math.floor(pcm.length / 2);
+    for (let n = 0; n < win && start + n < pcm.length; n++) {
+      const s = pcm[start + n];
+      re += s * Math.cos(w * n); im -= s * Math.sin(w * n);
+    }
+    const mag = Math.min(1, Math.sqrt(re * re + im * im) / (win * 0.35));
+    const h = Math.max(1, mag * (c.height - 16));
+    ctx.fillStyle = hz >= 17300 ? "#a78bfa" : "#22d3ee";
+    ctx.fillRect((b / bins) * c.width, c.height - 12 - h, c.width / bins - 1, h);
+  }
+}
+async function stegoTakeFile(file: File): Promise<void> {
+  stegoCarrier = new Uint8Array(await file.arrayBuffer());
+  $("stegoCarrierName").textContent = file.name;
+  const url = URL.createObjectURL(new Blob([new Uint8Array(stegoCarrier)], { type: "audio/wav" }));
+  ($("audioOrig") as HTMLAudioElement).src = url;
+  drawStegoSpectrum(stegoCarrier);
+  $("stegoStatus").textContent = `Carrier loaded: ${file.name}`;
+}
+function wireDrop(id: string, inputId: string, onFile: (f: File) => void): void {
+  const zone = $(id);
+  const input = $<HTMLInputElement>(inputId);
+  zone.onclick = () => input.click();
+  zone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") input.click(); });
+  zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
+  zone.addEventListener("drop", (e) => {
+    e.preventDefault(); zone.classList.remove("drag");
+    const f = e.dataTransfer?.files?.[0];
+    if (f) onFile(f);
+  });
+  input.onchange = () => { const f = input.files?.[0]; if (f) onFile(f); };
+}
+wireDrop("stegoDrop", "fileStegoCarrier2", (f) => void stegoTakeFile(f));
+wireDrop("stegoDropDecode", "fileStegoDecode", (f) => void (async () => {
+  try {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const evs = await backend.decodeWavBytesCapture(bytes);
+    const txt = evs.map((e) => (e as any).text || (e as any).code).filter(Boolean).join("\n");
+    $("stegoDecoded").textContent = txt || "(no authenticated payload — wrong key or not a SonicLink stego WAV)";
+    drawStegoSpectrum(bytes);
+  } catch (err) {
+    $("stegoDecoded").textContent = `Decode failed: ${err}`;
+  }
+})());
+$("btnGenCover").onclick = async () => {
+  const preset = $<HTMLSelectElement>("selCoverPreset").value;
+  const secs = Math.max(5, Math.min(120, Number($<HTMLInputElement>("inpCoverSecs").value) || 30));
+  const wav = await backend.generateCoverWav(preset, secs);
+  stegoCarrier = wav;
+  $("stegoCarrierName").textContent = `procedural ${preset} (${secs}s)`;
+  ($("audioOrig") as HTMLAudioElement).src = URL.createObjectURL(new Blob([new Uint8Array(wav)], { type: "audio/wav" }));
+  drawStegoSpectrum(wav);
+  $("stegoStatus").textContent = `Procedural ${preset} cover generated (${(wav.length / 1024).toFixed(0)} KB)`;
+};
+$("btnEmbedStego").onclick = async () => {
+  try {
+    if (!stegoCarrier) {
+      const preset = $<HTMLSelectElement>("selCoverPreset").value;
+      const secs = Math.max(5, Math.min(120, Number($<HTMLInputElement>("inpCoverSecs").value) || 30));
+      stegoCarrier = await backend.generateCoverWav(preset, secs);
+      $("stegoCarrierName").textContent = `procedural ${preset} (${secs}s)`;
+    }
+    const text = $<HTMLTextAreaElement>("sandboxText").value || $<HTMLTextAreaElement>("txText").value || "COVERT STEGO MESSAGE";
+    const stego = await backend.embedTextInWavCarrier(stegoCarrier, text, currentTxOpts());
+    downloadBytes(stego, "soniclink-stego.wav", "audio/wav");
+    ($("audioStego") as HTMLAudioElement).src = URL.createObjectURL(new Blob([new Uint8Array(stego)], { type: "audio/wav" }));
+    drawStegoSpectrum(stego);
+    $("stegoStatus").textContent = "Stego-WAV embedded and downloaded";
+    toast("Stego-WAV ready", "ok");
+  } catch (err) {
+    $("stegoStatus").textContent = `Stego failed: ${err}`;
+    toast(`Stego failed: ${err}`, "err");
+  }
+};
+drawStegoSpectrum(null);
+
+/* ---------------- CHAMELEON TAB ---------------- */
+$("btnApplyCham").onclick = async () => {
+  const on = $<HTMLInputElement>("chkChamEnable").checked;
+  const cover = $<HTMLInputElement>("inpChamCover").value;
+  const inp = $("txCoverText") as HTMLInputElement;
+  inp.value = on ? cover : "";
+  $("coverInputWrap").classList.toggle("hidden", !on);
+  $("chamStatus").textContent = on ? `Chameleon armed — cover slot: "${cover || "(empty)"}" (needs Cover Key set above)` : "Chameleon off.";
+  toast(on ? "Chameleon armed" : "Chameleon off", on ? "ok" : "");
+};
+$("btnChamSim").onclick = async () => {
+  const cover = $<HTMLInputElement>("inpChamCover").value || "Weather: rain, light winds.";
+  const secret = $<HTMLTextAreaElement>("sandboxText").value || "RENDEZVOUS 04:00";
+  try {
+    const wav = await backend.exportTextWav(secret, { ttlSecs: 0, duress: false, flash: false, coverText: cover });
+    const evs = await backend.decodeWavBytesCapture(wav);
+    const coverHit = evs.find((e) => (e as any).is_cover_layer);
+    $("chamStatus").textContent = coverHit
+      ? `Cover-key decode shows: "${(coverHit as any).text}" · Mission decode shows: "${evs.map((e) => (e as any).text).filter(Boolean).join(" / ")}"`
+      : "No cover-layer payload decoded with the active keys (set a Cover Key first, then Transmit from Comms).";
+  } catch (err) {
+    $("chamStatus").textContent = `Chameleon sim failed: ${err}`;
+  }
+};
+
+/* ---------------- BAND SWEEP BUTTON ---------------- */
+document.getElementById("btnSweepProbe")?.addEventListener("click", async () => {
+  const v = $("sweepVerdict");
+  if (v) v.textContent = "Sweeping 1-20 kHz… keep the device in a quiet room.";
+  try {
+    await backend.runBandSweepProbe((pts) => drawSweep(pts));
+  } catch (err) {
+    if (v) v.textContent = `Sweep probe failed: ${err}`;
+    toast(`Sweep probe failed: ${err}`, "err");
+  }
+});
+

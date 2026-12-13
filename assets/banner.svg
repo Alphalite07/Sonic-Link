@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="SonicLink banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0e13"/><stop offset="1" stop-color="#11161f"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#34d399"/><stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" fill="url(#bg)"/>
+  <rect x="24" y="24" width="1152" height="252" fill="none" stroke="#232a36" stroke-width="1"/>
+  <g fill="none" stroke="url(#wave)" stroke-width="3" stroke-linecap="round">
+    <path d="M70 150 q14 -70 28 0 q14 70 28 0 q14 -96 28 0 q14 96 28 0 q14 -60 28 0 q14 60 28 0 q14 -110 28 0 q14 70 28 0"/>
+    <path d="M360 150 q12 -52 24 0 q12 52 24 0 q12 -80 24 0 q12 80 24 0 q12 -46 24 0 q12 46 24 0" opacity=".65"/>
+  </g>
+  <text x="640" y="132" fill="#eceff4" font-family="Segoe UI, Arial, sans-serif" font-size="72" font-weight="700" letter-spacing="2">SONICLINK</text>
+  <text x="644" y="176" fill="#8fa0b5" font-family="Segoe UI, Arial, sans-serif" font-size="24">Encrypted acoustic links — no network, no infrastructure</text>
+  <text x="644" y="216" fill="#22d3ee" font-family="Consolas, monospace" font-size="16">XChaCha20-Poly1305 · Dynamic FHSS · RS(255,223) FEC · Chameleon dual-slot</text>
+  <text x="644" y="246" fill="#5e6b7d" font-family="Consolas, monospace" font-size="13">Audible 1.0-3.6 kHz · Ultrasonic 17.3-19.9 kHz · 100% offline PWA + Tauri</text>
+</svg>

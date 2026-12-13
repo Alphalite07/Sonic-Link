@@ -57,6 +57,8 @@ export type CalibrationReport = {
   recommended_band: string;
 };
 
+export type SweepPoint = { hz: number; db: number };
+
 export type SonicTextEvent = {
   text: string;
   callsign: string;
@@ -139,6 +141,7 @@ export interface SonicCallbacks {
   onRgbFrame: (rgb: Uint8Array | number[], row?: number) => void;
   onTelemetry: (t: RxTelemetry) => void;
   onCalibration?: (c: CalibrationReport) => void;
+  onSweep?: (pts: SweepPoint[]) => void;
 }
 
 export const isTauri = () =>
@@ -162,6 +165,7 @@ export class SonicBackend {
   private analogMode = false;
   private lastTelMs = 0;
   private probeChunks: Float32Array[] | null = null;
+  private sweepChunks: Float32Array[] | null = null;
 
   constructor(cb: SonicCallbacks) {
     this.cb = cb;
@@ -192,6 +196,7 @@ export class SonicBackend {
       listen<CalibrationReport>("calibration-result", (e) =>
         this.cb.onCalibration?.(e.payload)
       );
+      listen<SweepPoint[]>("sweep-result", (e) => this.cb.onSweep?.(e.payload));
       listen<number[]>("rx-rgb-frame", async (e) => {
         const row = await this.tauriInvoke<number>("rgb_row_progress").catch(() => undefined);
         this.cb.onRgbFrame(e.payload, row);
@@ -435,6 +440,41 @@ export class SonicBackend {
     if (isTauri()) await this.tauriInvoke("set_audio_devices", { input, output });
   }
 
+/** Sandbox plumbing: raw WASM engine access for the virtual channel loop. */
+  wasmEngine(): any {
+    return this.wasm;
+  }
+  sampleRate(): number {
+    return this.audioCtx?.sampleRate ?? 48000;
+  }
+  auditionPcm(pcm: Float32Array): void {
+    this.playWebPcm(pcm);
+  }
+
+  async generateCoverWav(preset: string, seconds: number): Promise<Uint8Array> {
+    if (isTauri()) { return new Uint8Array(await this.tauriInvoke<number[]>("generate_cover_wav", { preset, seconds })); }
+    const sr = this.audioCtx?.sampleRate ?? 48000;
+    return new Uint8Array(this.wasm.generate_cover_wav(preset, sr, seconds));
+  }
+
+  async runBandSweepProbe(onDone: (pts: SweepPoint[]) => void): Promise<void> {
+    if (isTauri()) { await this.tauriInvoke("run_band_sweep_probe"); const prev = this.cb.onSweep; this.cb.onSweep = (pts) => { prev?.(pts); onDone(pts); }; return; }
+    const wasListening = Boolean(this.micStream);
+    if (!wasListening) await this.toggleMic(true);
+    const sr = this.audioCtx!.sampleRate;
+    const sweep: Float32Array = this.wasm.generate_band_sweep(sr);
+    this.sweepChunks = [];
+    this.playWebPcm(sweep);
+    await new Promise((r) => setTimeout(r, sweep.length / sr * 1000 + 400));
+    const chunks: Float32Array[] = this.sweepChunks ?? [];
+    this.sweepChunks = null;
+    const total = chunks.reduce((acc: number, c: Float32Array) => acc + c.length, 0);
+    const merged = new Float32Array(total); let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+    onDone(JSON.parse(this.wasm.analyze_band_sweep(merged, sr)) as SweepPoint[]);
+    if (!wasListening) await this.toggleMic(false);
+  }
+
   async runCalibrationProbe(): Promise<void> {
     if (isTauri()) {
       await this.tauriInvoke("run_calibration_probe");
@@ -537,6 +577,7 @@ export class SonicBackend {
     this.workletNode.port.onmessage = (e) => {
       const chunk = e.data as Float32Array;
       if (this.probeChunks) {
+        this.sweepChunks?.push(new Float32Array(chunk));
         this.probeChunks.push(new Float32Array(chunk));
         return;
       }
@@ -748,6 +789,13 @@ export class SonicBackend {
       opts.flash,
       opts.coverText
     );
+  }
+
+  async decodeWavBytesCapture(bytes: Uint8Array): Promise<SonicEvent[]> {
+    if (isTauri()) {
+      return this.tauriInvoke<SonicEvent[]>("decode_wav_bytes", { wavBytes: Array.from(bytes) });
+    }
+    return JSON.parse(this.wasm.decode_wav_bytes(bytes)) as SonicEvent[];
   }
 
   async decodeWavBytes(bytes: Uint8Array): Promise<void> {

@@ -89,6 +89,10 @@ pub struct SelfTestReport {
     pub items: Vec<DiagnosticItem>,
 }
 
+/// One frequency-response sweep point (1 kHz to 20 kHz).
+#[derive(Clone, Debug, Serialize)]
+pub struct SweepPoint { pub hz: f32, pub db: f32 }
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CalibrationReport {
     pub audible_snr_db: f32,
@@ -1201,6 +1205,46 @@ impl SonicEngine {
         }
     }
 
+
+    /// Short 1-20 kHz stepped-tone sweep used to plot real speaker/mic roll-off.
+    pub fn generate_band_sweep(sample_rate: u32) -> Vec<f32> {
+        let sr = sample_rate as f32;
+        let tone_n = (0.09 * sr) as usize;
+        let gap_n = (0.02 * sr) as usize;
+        let mut pcm = Vec::new();
+        let mut f = 1000.0f32;
+        while f <= 20_000.0 {
+            for i in 0..tone_n {
+                let env = (i as f32 / 200.0).min(1.0).min((tone_n - i) as f32 / 200.0);
+                let tt = i as f32 / sr;
+                pcm.push((2.0 * std::f32::consts::PI * f * tt).sin() * 0.45 * env.max(0.0));
+            }
+            pcm.resize(pcm.len() + gap_n, 0.0);
+            f *= 1.059_463_1; // semitone steps
+        }
+        pcm
+    }
+
+    /// Goertzel power per sweep tone, returned as dB relative to the peak tone.
+    pub fn analyze_band_sweep(samples: &[f32], sample_rate: u32) -> Vec<SweepPoint> {
+        let win = ((0.060 * sample_rate as f32) as usize).max(64);
+        let slot = (((0.09 + 0.02) * sample_rate as f32) as usize).max(win);
+        let mut out = Vec::new();
+        let mut f = 1000.0f32;
+        while f <= 20_000.0 {
+            let start = out.len() * slot;
+            let end = (start + win).min(samples.len());
+            let db = if end > start + 16 {
+                10.0 * goertzel_power(&samples[start..end], f, sample_rate).max(1e-12).log10()
+            } else { -120.0 };
+            out.push(SweepPoint { hz: f, db });
+            f *= 1.059_463_1;
+        }
+        let peak = out.iter().map(|p| p.db).fold(f32::NEG_INFINITY, f32::max);
+        for p in &mut out { p.db -= peak; }
+        out
+    }
+
     /// Seals mission log JSON/UTF-8 bytes with XChaCha20-Poly1305 under the active MissionKey.
     pub fn seal_mission_log(&self, log_json: &str) -> Result<Vec<u8>, String> {
         let log_key = MasterKey::from_raw(self.crypto.mission_key().derive_subkey(b"SEALED-LOG-V2"));
@@ -1225,6 +1269,45 @@ impl SonicEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_procedural_cover_audio_generated() {
+        use crate::wav::{generate_cover_audio, CoverPreset};
+        for preset in [CoverPreset::Rain, CoverPreset::Pad, CoverPreset::Vinyl] {
+            let a = generate_cover_audio(preset, 48_000, 3.0);
+            assert!(a.len() >= 100_000, "preset {:?}", preset);
+            assert!(a.iter().all(|s| s.is_finite() && s.abs() <= 0.9));
+            assert!(a.iter().map(|s| s.abs()).fold(0.0f32, f32::max) > 0.1);
+        }
+        assert_eq!(generate_cover_audio(CoverPreset::Rain, 48_000, 1.0), generate_cover_audio(CoverPreset::Rain, 48_000, 1.0));
+    }
+
+    #[test]
+    fn test_band_sweep_generate_and_analyze() {
+        let chirp = SonicEngine::generate_band_sweep(48_000);
+        assert!(chirp.len() > 48_000);
+        let pts = SonicEngine::analyze_band_sweep(&chirp, 48_000);
+        assert!(pts.len() >= 20);
+        assert!((pts.first().unwrap().hz - 1000.0).abs() < 1.0);
+        let peak_db = pts.iter().map(|p| p.db).fold(f32::NEG_INFINITY, f32::max);
+        assert!(peak_db.abs() < 0.01);
+        assert_eq!(pts.iter().filter(|p| p.db < -30.0).count(), 0);
+    }
+
+    #[test]
+    fn test_stego_procedural_roundtrip() {
+        use crate::wav::{generate_cover_wav, CoverPreset};
+        let mut tx = SonicEngine::new(48_000);
+        tx.set_callsign("TX");
+        let hex = tx.export_psk_bech32();
+        let mut rx = SonicEngine::new(48_000);
+        rx.set_callsign("RX");
+        rx.import_psk(&hex).unwrap();
+        let carrier = generate_cover_wav(CoverPreset::Rain, 48_000, 12.0);
+        let stego = tx.embed_text_in_wav_carrier(&carrier, "PROCEDURAL-RAIN-DEAD-DROP", 0, false, false, None).unwrap();
+        let ev = rx.decode_wav_bytes(&stego).unwrap();
+        assert!(ev.iter().any(|e| matches!(e, SonicEvent::Text { text, .. } if text.contains("PROCEDURAL-RAIN-DEAD-DROP"))));
+    }
 
     #[test]
     fn turbo_dual_band_quiet_mic_ratchet_and_replay_shield() {

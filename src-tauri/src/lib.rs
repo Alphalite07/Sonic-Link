@@ -356,6 +356,17 @@ fn run_calibration_probe(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn run_band_sweep_probe(state: State<AppState>) -> Result<(), String> {
+    state.audio.send(AudioCommand::RunBandSweep)
+}
+
+#[tauri::command]
+fn generate_cover_wav(preset: String, seconds: f32) -> Result<Vec<u8>, String> {
+    let preset = soniclink_core::wav::CoverPreset::parse(&preset).ok_or_else(|| "preset must be rain|pad|vinyl".to_string())?;
+    Ok(soniclink_core::wav::generate_cover_wav(preset, 48_000, seconds))
+}
+
+#[tauri::command]
 fn seal_mission_log(log_json: String, state: State<AppState>) -> Result<Vec<u8>, String> {
     state.engine.lock().unwrap().seal_mission_log(&log_json)
 }
@@ -432,6 +443,8 @@ pub fn run() {
             rgb_row_progress,
             run_self_diagnostics,
             run_calibration_probe,
+            run_band_sweep_probe,
+            generate_cover_wav,
             list_audio_devices,
             set_audio_devices,
             seal_mission_log,
