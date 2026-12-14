@@ -792,10 +792,21 @@ export class SonicBackend {
   }
 
   async decodeWavBytesCapture(bytes: Uint8Array): Promise<SonicEvent[]> {
+    // Force a fresh capture decode: clear the mesh content-dedup cache so
+    // repeated sandbox/verification decodes of the same text don't collide
+    // with the live mesh cache, keeping Node B honest on repeat runs.
+    await this.resetDedupCache();
     if (isTauri()) {
       return this.tauriInvoke<SonicEvent[]>("decode_wav_bytes", { wavBytes: Array.from(bytes) });
     }
     return JSON.parse(this.wasm.decode_wav_bytes(bytes)) as SonicEvent[];
+  }
+
+  async resetDedupCache(): Promise<void> {
+    try {
+      if (isTauri()) { await this.tauriInvoke("reset_dedup_cache"); return; }
+      this.wasm?.reset_dedup_cache?.();
+    } catch { /* older runtime without dedup reset */ }
   }
 
   async decodeWavBytes(bytes: Uint8Array): Promise<void> {

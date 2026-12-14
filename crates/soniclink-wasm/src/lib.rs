@@ -95,6 +95,10 @@ impl WasmSonicEngine {
         self.inner.reset_rx();
     }
 
+    pub fn reset_dedup_cache(&mut self) {
+        self.inner.reset_dedup_cache();
+    }
+
     pub fn clear_rgb_canvas(&mut self) {
         self.inner.clear_rgb_canvas();
     }

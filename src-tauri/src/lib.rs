@@ -267,6 +267,11 @@ fn decode_wav_bytes(
 }
 
 #[tauri::command]
+fn reset_dedup_cache(state: State<AppState>) {
+    state.engine.lock().unwrap().reset_dedup_cache();
+}
+
+#[tauri::command]
 fn send_x25519_audio(state: State<AppState>) -> Result<String, String> {
     let sr = state.audio.sample_rate;
     let (pcm, qr) = state.engine.lock().unwrap().encode_x25519_audio(sr)?;
@@ -435,6 +440,7 @@ pub fn run() {
             send_encrypted_rgb_image,
             export_text_wav,
             decode_wav_bytes,
+            reset_dedup_cache,
             send_x25519_audio,
             send_file_drop,
             send_grid_pin,

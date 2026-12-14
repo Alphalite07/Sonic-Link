@@ -77,7 +77,7 @@
     </section>
 
     <!-- SPECTRUM & TELEMETRY -->
-    <section class="panel spectrum-panel">
+    <section class="panel spectrum-panel hidden" id="spectrumPanel">
       <div class="telemetry-line">
         <div class="tel-group">
           <span id="telState" class="mono">IDLE</span>
@@ -92,16 +92,26 @@
       </div>
       <canvas id="waterfallCanvas" width="840" height="60"></canvas>
     </section>
-    <button id="liveBar" class="live-bar" title="Expand full waterfall">
-      <canvas id="liveMiniCanvas" width="300" height="22"></canvas>
+    <button id="liveBar" class="live-bar" title="Expand full waterfall" aria-expanded="false">
+      <span class="live-dot" id="liveDot" aria-hidden="true"></span>
       <span id="liveState" class="mono">IDLE · no carrier</span>
+      <canvas id="liveMiniCanvas" width="300" height="22"></canvas>
       <span id="liveTxEta" class="mono"></span>
+      <span class="live-expand" aria-hidden="true">&#x26F6;</span>
     </button>
 
-    <!-- KEY BAR -->
-    <section class="panel keybar">
+    <!-- SESSION STRIP + COLLAPSIBLE KEY DRAWER -->
+    <section class="panel keybar session-strip">
+      <div class="row session-strip-row">
+        <span class="group-label">Session</span>
+        <span id="sessionCallsign" class="mono session-callsign">VIPER-01</span>
+        <span id="sessionKeyBadge" class="tag tag-info mono">DEFAULT</span>
+        <span id="keyFp" class="tag tag-ok mono hidden">DEFAULT</span>
+        <input id="inpCallsign" type="text" maxlength="8" value="VIPER-01" placeholder="Callsign" class="input-callsign session-callsign-input" aria-label="Callsign" />
+        <button id="btnManageKeys" class="btn-sm" aria-expanded="false" aria-controls="keyDrawer">Manage Keys &rarr;</button>
+      </div>
+      <div id="keyDrawer" class="key-drawer hidden">
       <div class="row">
-        <input id="inpCallsign" type="text" maxlength="8" value="VIPER-01" placeholder="Callsign" class="input-callsign" />
         <input id="inpPass" type="password" placeholder="Passphrase, 64-hex PSK, or peer X25519 key..." class="input-grow" />
         <button id="btnDerive">Apply Key</button>
         <button id="btnGenPsk">New PSK</button>
@@ -146,6 +156,7 @@
           <span id="qrStatus" class="muted-sm">Scan QR or broadcast key over audio to establish ECDH.</span>
         </div>
       </div>
+      </div><!-- /#keyDrawer -->
     </section>
 
     <!-- NAVIGATION TABS -->
@@ -387,6 +398,10 @@
       </section>
       <section class="panel">
         <div class="panel-head"><h2>Node B (Decrypted)</h2><span id="sandboxFec" class="muted-sm mono"></span></div>
+        <div id="sandboxSstvWrap" class="hidden">
+          <canvas id="sandboxSstvCanvas" width="48" height="48" class="pixel-screen" aria-label="Decoded Sandbox SSTV image"></canvas>
+          <span id="sandboxSstvLabel" class="muted-sm mono">Decoded 48&times;48 SSTV on Node B</span>
+        </div>
         <pre id="sandboxRx" class="msg-body">(nothing received yet — press Transmit)</pre>
         <h2>Channel trace</h2>
         <div id="sandboxLog" class="muted-sm">—</div>
@@ -400,7 +415,7 @@
         <label class="check"><input type="checkbox" id="chkChamEnable" /><span>Enable Chameleon cover layer</span></label>
         <p class="muted-sm">Set a separate <strong>Cover Key</strong> in the key bar, then write a cover story below. The mission text in Comms is sealed under the mission key; the cover text is sealed under the cover key in the same packet.</p>
         <label class="field-block"><span>Cover story (shown under cover key only)</span>
-          <input id="inpChamCover" type="text" placeholder="e.g. Weather: rain, light winds." /></label>
+          <input id="inpChamCover" type="text" class="input-cover" placeholder="e.g. Weather: rain, light winds." /></label>
         <div class="row">
           <button id="btnApplyCham" class="btn-primary">Arm Chameleon</button>
           <button id="btnChamSim" class="btn-sm">Simulate Cover-Key Decode</button>
@@ -435,8 +450,16 @@
           <p class="muted-sm">Custom WAV is low-passed at 14.2 kHz; the payload rides at 17.3-19.9 kHz.</p>
           <input type="file" id="fileStegoCarrier2" accept=".wav,audio/wav" hidden />
         </div>
+        <label class="field-block" for="inpStegoSecret">
+          <span>Secret Message to Embed</span>
+          <textarea id="inpStegoSecret" rows="3" placeholder="Type the secret message (UTF-8) to hide inside the carrier..."></textarea>
+        </label>
+        <div class="row stego-secret-meta">
+          <span id="stegoByteCount" class="muted-sm mono">0 bytes</span>
+          <span id="stegoSecretStatus" class="muted-sm">No secret entered yet.</span>
+        </div>
         <div class="row">
-          <button id="btnEmbedStego" class="btn-primary">Embed &amp; Download Stego-WAV</button>
+          <button id="btnEmbedStego" class="btn-primary btn-violet">Embed &amp; Download Stego-WAV</button>
           <span id="stegoCarrierName" class="muted-sm mono"></span>
         </div>
         <canvas id="stegoSpectrum" width="640" height="90" class="stego-spectrum"></canvas>
@@ -460,8 +483,26 @@
     <main id="panel-keys" class="two-col hidden">
       <section class="panel">
         <div class="panel-head"><h2>Keys &amp; Pairing</h2><span class="muted-sm">X25519 QR / acoustic, SAS-verified</span></div>
-        <p class="muted-sm">Pairing, PSK import/generate and the cover key live in the key bar above (Apply Key, New PSK, Import PSK, Pair, Cover Key). Use <strong>?</strong> for shortcuts.</p>
+        <p class="muted-sm">Full key controls live in the collapsible quick-key drawer on the Session Strip (top of page). Open it here — no duplicate controls, one source of truth:</p>
+        <div class="row">
+          <button id="btnOpenKeyDrawerFromKeys" class="btn-primary">Manage Keys &rarr;</button>
+          <button id="btnKeysPairTab" class="btn-sm">Open Pair Drawer</button>
+        </div>
+        <dl class="key-status-list mono">
+          <div><dt>Session badge</dt><dd id="keysSessionBadge">DEFAULT</dd></div>
+          <div><dt>Key fingerprint</dt><dd id="keysFingerprint">DEFAULT</dd></div>
+          <div><dt>Cover key</dt><dd id="keysCoverStatus">OFF</dd></div>
+          <div><dt>Callsign</dt><dd id="keysCallsign">VIPER-01</dd></div>
+        </dl>
         <div id="keysSummary" class="mono muted-sm">No pairing yet.</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>PSK formats</h2></div>
+        <ul class="spec-list">
+          <li><strong>Hex</strong> (64 chars), <strong>base64</strong>, or <strong>bech32</strong> (<span class="mono">sonic1…</span>) — paste into the passphrase field in the drawer and choose <em>Import PSK</em>.</li>
+          <li><strong>New PSK</strong> generates a fresh 256-bit key and reveals it once for export.</li>
+          <li><strong>ECDH pairing</strong> — QR camera scan, acoustic PubKey broadcast, then verify the 8-character SAS with your peer.</li>
+        </ul>
       </section>
     </main>
 
